@@ -14,7 +14,9 @@ export type GoalRecall = 'off' | 'first' | 'every';
 export type RulesLocale = 'en' | 'zh' | 'bilingual';
 export interface Config {
     enabled?: boolean;
-    rsrsPath?: string;
+    runtimeUrl?: string;
+    runtimeToken?: string;
+    runtimeDataDir?: string;
     recallLimit?: number;
     recallThreshold?: number;
     budgetChars?: number;

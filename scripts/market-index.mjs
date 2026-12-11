@@ -106,8 +106,8 @@ const index = {
       name: MANIFEST.name,
       title: { en: 'Respire Memory', zh: 'Respire 记忆' },
       description: {
-        en: 'Local-first encrypted memory: recalls titles before each answer, stores explicit facts (记： prefix), and checks for unsaved findings before stopping. Requires the rsrs CLI engine.',
-        zh: '本地优先的端侧加密记忆：回答前自动召回标题、「记：」一前缀即落库、收尾检查未存结论。需要 rsrs CLI 引擎。',
+        en: 'Local-first encrypted memory: recalls titles before each answer, leaves explicit facts (记： prefix) pending for review, and checks for unsaved findings before stopping. Connects directly to Respire Runtime.',
+        zh: '本地优先的端侧加密记忆：回答前自动召回标题、「记：」前缀留下待整理请求、收尾检查未存结论。直连 Respire Runtime。',
       },
       icon: './icon.svg',
       author: MANIFEST.author,
