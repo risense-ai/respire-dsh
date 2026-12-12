@@ -126,6 +126,200 @@ test('registers stable rules, appends current-step recall, preserves downstream 
   await h.ctx.fiber.dispose()
 })
 
+test('shell guard allows read-only inspection of memory paths and Runtime URLs', async () => {
+  const h = harness({ runtimeUrl: 'https://runtime.example.test:18443' })
+  for (const name of ['bash', 'pwsh', 'terminal_send', 'Shell', 'exec_command', 'mcp__terminal__run_command']) {
+    for (const command of [
+      "rg -n '/v1/memories' vendor/",
+      'cat docs/v1/notes.md',
+      'rg -n parent_id /workspace/memories/notes.md',
+      "rg -n 'POST /v1/memories' vendor/",
+      "rg -n 'curl -XPOST http://127.0.0.1:15169/v1/memories' docs/",
+      'rg -n \'requests.request("POST", "/v1/memories")\' src/',
+      ...['rg', 'grep', 'cat', 'git grep', 'head', 'tail', 'ls', 'find', 'jq', "sed -n '1,20p'", "awk '{print}'"].map(inspector =>
+        `${inspector} 'requests.request("POST", "/v1/memories")'`),
+      'rg -n "method: POST" docs/v1/memories.md',
+      'curl -s https://api.example.com/v1/models',
+      'curl http://127.0.0.1:15169/v1/memories',
+      'curl -f http://127.0.0.1:15169/v1/memories',
+      'curl -D headers.txt http://127.0.0.1:15169/v1/memories',
+      'curl -X GET https://runtime.example.test:18443/v1/memories',
+      'curl --request HEAD https://runtime.example.test:18443/v1/memories',
+      'Invoke-RestMethod -Method Get -Uri https://runtime.example.test:18443/v1/memories',
+      'node -e \'fetch("https://runtime.example.test:18443/v1/memories")\'',
+      'curl -XPOST https://api.example.com/v1/models',
+    ]) assert.equal((await h.tool(name, command)).kind, 'allow', `${name}: ${command}`)
+  }
+  assert.equal(h.calls.length, 0)
+  await h.ctx.fiber.dispose()
+})
+
+test('shell guard allows method documentation written with echo and printf', async () => {
+  const h = harness({ runtimeUrl: 'https://runtime.example.test:18443' })
+  for (const command of [
+    "echo 'method: POST' > docs/v1/memories.md",
+    "printf '%s\\n' 'method: POST' > docs/v1/memories.md",
+    "echo 'curl method: POST' > docs/v1/memories.md",
+    ...['PUT', 'PATCH', 'DELETE'].map(method =>
+      `printf '%s\\n' 'method: ${method}' >> docs/v1/memories.md`),
+  ]) assert.equal((await h.tool('bash', command)).kind, 'allow', command)
+  assert.equal(h.calls.length, 0)
+  await h.ctx.fiber.dispose()
+})
+
+test('shell guard recognizes HTTP write options and separated memory route segments', async () => {
+  const h = harness({ runtimeUrl: 'https://runtime.example.test:18443' })
+  for (const command of [
+    'curl -XPUT https://runtime.example.test:18443/v1/memories/id',
+    'curl --request=PATCH https://runtime.example.test:18443/v1/memories/id',
+    'curl -d@body.json https://runtime.example.test:18443/v1/memories',
+    'curl --data-binary=@body.json https://runtime.example.test:18443/v1/memories',
+    'curl --json @body.json https://runtime.example.test:18443/v1/memories',
+    'curl -Fbody=@body.json https://runtime.example.test:18443/v1/memories',
+    'wget --post-file=body.json https://runtime.example.test:18443/v1/memories',
+    'http POST https://runtime.example.test:18443/v1/memories',
+    'http.exe POST https://runtime.example.test:18443/v1/memories',
+    'http.exe PATCH https://runtime.example.test:18443/opaque',
+    'curl.exe -XPOST https://runtime.example.test:18443/v1/memories',
+    'wget.exe --post-data=body https://runtime.example.test:18443/v1/memories',
+    'Invoke-WebRequest -Uri https://runtime.example.test:18443/v1/memories -Body $body',
+    'curl -XPOST "http://$HOST/$(printf v1)/$(printf memories)"',
+    'BASE=https://runtime.example.test:18443; API=v1; RESOURCE=memories; curl -XPOST "$BASE/$API/$RESOURCE"',
+    'RESOURCE=memories; API=v1; curl -XPOST "https://runtime.example.test:18443/$API/$RESOURCE"',
+    'node -e \'fetch("https://runtime.example.test:18443/" + "v1" + "/" + "memories", {method:"POST"})\'',
+    'python -c \'requests.post("https://runtime.example.test:18443/" + "v1" + "/" + "memories")\'',
+  ]) {
+    const denied = await h.tool('bash', command, true)
+    assert.equal(denied.kind, 'deny', command)
+    assert.match(denied.reason, /shell guard.*direct Runtime memory write/)
+    assert.match(denied.reason, /foreground respire_memory/)
+    assert.doesNotMatch(denied.reason, /target library cannot be verified|placement pending/)
+  }
+  assert.equal(h.dispatched.length, 0)
+  assert.equal(h.calls.length, 0)
+  await h.ctx.fiber.dispose()
+})
+
+test('shell guard recognizes combined curl short flags without reading option arguments as flags', async () => {
+  const h = harness({ runtimeUrl: 'https://runtime.example.test:18443' })
+  for (const client of ['curl', 'curl.exe']) {
+    for (const url of [
+      'http://127.0.0.1:15169/v1/memories',
+      'https://other.example.test/v1/memories',
+      'https://runtime.example.test:18443/opaque',
+    ]) {
+      for (const flags of ['-sF body=@body.json', '-fsSd@body.json', '-sTbody.json', '-sXPOST', '-vsX PATCH', '-sXDELETE']) {
+        const command = `${client} ${flags} ${url}`
+        assert.equal((await h.tool('bash', command, true)).kind, 'deny', command)
+      }
+    }
+  }
+  assert.equal(h.dispatched.length, 0)
+  for (const flags of ['-fsS', '-sXGET', '-sX HEAD', '-oPOST.json', '-sDheaders.txt', '-sH X-Form:yes']) {
+    const command = `curl ${flags} https://runtime.example.test:18443/v1/memories`
+    assert.equal((await h.tool('bash', command)).kind, 'allow', command)
+  }
+  assert.equal((await h.tool('bash', 'curl -fsSd@body.json https://api.example.com/v1/models')).kind, 'allow')
+  assert.equal(h.calls.length, 0)
+  await h.ctx.fiber.dispose()
+})
+
+test('shell guard keeps checking inspector commands that execute code', async () => {
+  const h = harness()
+  for (const command of [
+    'rg text docs/; curl -XPOST http://127.0.0.1:15169/v1/memories',
+    'rg "$(curl -XPOST http://127.0.0.1:15169/v1/memories)" docs/',
+    'cat `curl -XPOST http://127.0.0.1:15169/v1/memories`',
+    "rg --pre 'curl -XPOST http://127.0.0.1:15169/v1/memories' text docs/",
+    'find . -exec curl -XPOST http://127.0.0.1:15169/v1/memories \\;',
+    'git -c alias.send="!curl -XPOST http://127.0.0.1:15169/v1/memories" send',
+    "git grep --open-files-in-pager='curl -XPOST http://127.0.0.1:15169/v1/memories' text",
+    ...['sed', 'awk'].flatMap(inspector => ['-f program', '--file=program', '--file program'].map(flag =>
+      `${inspector} ${flag} 'curl -XPOST http://127.0.0.1:15169/v1/memories'`)),
+    "sed 'e curl -XPOST http://127.0.0.1:15169/v1/memories' docs/notes.md",
+    "sed 's|text|curl -XPOST http://127.0.0.1:15169/v1/memories|e' docs/notes.md",
+    "sed 's|text|curl -XPOST http://127.0.0.1:15169/v1/memories|ge' docs/notes.md",
+    'awk \'BEGIN {system("curl -XPOST http://127.0.0.1:15169/v1/memories")}\'',
+  ]) assert.equal((await h.tool('bash', command)).kind, 'deny', command)
+  assert.equal(h.dispatched.length, 0)
+  await h.ctx.fiber.dispose()
+})
+
+test('shell guard denies positional and keyword Python HTTP writes while allowing reads', async () => {
+  const h = harness({ runtimeUrl: 'https://runtime.example.test:18443' })
+  for (const client of ['requests', 'httpx']) {
+    for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
+      for (const url of [
+        'http://127.0.0.1:15169/v1/memories',
+        'https://other.example.test/v1/memories/id',
+        'https://runtime.example.test:18443/opaque',
+      ]) {
+        for (const args of [
+          `"${method}", "${url}"`,
+          `method="${method}", url="${url}"`,
+          `"${method.slice(0, 2)}" "${method.slice(2)}", "${url}"`,
+          `method="${method.slice(0, 2)}" "${method.slice(2)}", url="${url}"`,
+          `${[...method].map(letter => `"${letter}"`).join(' ')}, "${url}"`,
+          ` # send\n "${method.slice(0, 2)}" # verb\n "${method.slice(2)}", "${url}"`,
+          `method= # verb\r\n "${method.slice(0, 2)}" # rest\r\n "${method.slice(2)}", url="${url}"`,
+          ` # send\n "${method}", # target\n "${url}"`,
+          ` # send\r\n method= # verb\r\n "${method}", url= # target\r\n "${url}"`,
+        ]) {
+          const command = `python -c 'import ${client}; ${client}.request(${args})'`
+          const denied = await h.tool('bash', command, true)
+          assert.equal(denied.kind, 'deny', command)
+          assert.match(denied.reason, /shell guard.*direct Runtime memory write/)
+        }
+      }
+    }
+  }
+  assert.equal(h.dispatched.length, 0)
+  for (const command of [
+    "rg -n 'POST /v1/memories' vendor/",
+    'cat /workspace/memories/notes.md',
+    ...['requests', 'httpx'].flatMap(client => [
+      ...['GET', 'HEAD', 'OPTIONS'].flatMap(method => [
+        `python -c 'import ${client}; ${client}.request("${method}", "http://127.0.0.1:15169/v1/memories")'`,
+        `python -c 'import ${client}; ${client}.request("${method.slice(0, 1)}" "${method.slice(1)}", "http://127.0.0.1:15169/v1/memories")'`,
+        `python -c 'import ${client}; ${client}.request(method="${method.slice(0, 1)}" "${method.slice(1)}", url="https://runtime.example.test:18443/opaque")'`,
+      ]),
+      `python -c 'import ${client}; ${client}.request(method="GET", url="https://runtime.example.test:18443/v1/memories")'`,
+      `python -c 'import ${client}; ${client}.request( # POST writes are disabled\n "GET", "http://127.0.0.1:15169/v1/memories")'`,
+      `python -c 'import ${client}; ${client}.request(method= # POST writes are disabled\n "GET", url="http://127.0.0.1:15169/v1/memories")'`,
+      `python -c 'import ${client}; ${client}.request("POST", "https://api.example.com/v1/models")'`,
+    ]),
+  ]) assert.equal((await h.tool('bash', command)).kind, 'allow', command)
+  assert.equal(h.calls.length, 0)
+  await h.ctx.fiber.dispose()
+})
+
+test('shell guard uses the configured Runtime host and port for opaque write paths', async () => {
+  const h = harness({ runtimeUrl: 'https://runtime.example.test:18443' })
+  for (const name of ['bash', 'powershell', 'execute_command', 'mcp__terminal__exec_command']) {
+    assert.equal((await h.tool(name, { cmd: 'curl -XPOST https://runtime.example.test:18443/$path' })).kind, 'deny')
+    for (const command of [
+      'curl -XPOST https://runtime.example.test:184430/$path',
+      'curl -XPOST https://other.example.test:18443/$path',
+      'curl -XPOST https://prefixruntime.example.test:18443/$path',
+    ]) assert.equal((await h.tool(name, { cmd: command })).kind, 'allow', command)
+  }
+  assert.equal(h.calls.length, 0)
+  await h.ctx.fiber.dispose()
+})
+
+test('shell heuristic does not inspect command fields on non-shell tools', async () => {
+  const h = harness()
+  for (const name of ['read_file', 'search', 'custom_tool', 'respire_memory_preview']) {
+    for (const args of [
+      { command: 'curl -XPOST http://host/v1/memories' },
+      { cmd: 'curl -d@body.json http://127.0.0.1:15169/v1/memories' },
+      { text: 'curl -XDELETE http://host/v1/memories/id' },
+    ]) assert.equal((await h.tool(name, args)).kind, 'allow', name)
+  }
+  assert.equal(h.calls.length, 0)
+  await h.ctx.fiber.dispose()
+})
+
 test('downstream rejection prevents all side effects', async () => {
   const h = harness()
   assert.deepEqual(await h.step([human('记：项目采用 TypeScript')], 1, { kind: 'reject' }), { kind: 'reject' })

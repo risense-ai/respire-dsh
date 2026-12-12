@@ -4,7 +4,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed, UserMessage } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import z from '@deepseek-ai/schemastery'
-import { containsSecret, MCP_WRITE_DENIAL, memoryToolWrite, memoryWrite, recallText, record, RULES, RULES_ZH, SKILL_PREFIX, SKIP_PREFIX, STORE_PREFIX, STORE_GUIDANCE, storeText } from './memory.js'
+import { containsSecret, MCP_WRITE_DENIAL, SHELL_WRITE_DENIAL, shellTool, memoryToolWrite, memoryWrite, recallText, record, RULES, RULES_ZH, SKILL_PREFIX, SKIP_PREFIX, STORE_PREFIX, STORE_GUIDANCE, storeText } from './memory.js'
 import { MemoryRuntime, OPERATIONS, WRITE_OPERATIONS } from './runtime.js'
 import { RuntimeError } from '../vendor/respire-runtime-client.mjs'
 import type { Json } from '../vendor/respire-runtime-client.mjs'
@@ -293,7 +293,8 @@ export function apply(ctx: Context, options: Config = {}): void {
     return '【respire 拦截】连续失败已达阈值，写操作暂缓：先用前台 respire_memory recall 查询（2–3 组词）。show 不算解除；obstacleHoldWrites 关闭或 TTL 到期后放行。'
   }
   toolHost.tools.guard(exec => {
-    if (memoryToolWrite(exec.name) || memoryWrite(commandOf(exec))) return MCP_WRITE_DENIAL
+    if (memoryToolWrite(exec.name)) return MCP_WRITE_DENIAL
+    if (shellTool(exec.name) && memoryWrite(commandOf(exec), config.runtimeUrl)) return SHELL_WRITE_DENIAL
     if (exec.name === 'respire_memory' && WRITE_OPERATIONS.has(String(record(exec.arguments)?.operation))) return holdReason(exec)
   })
   ctx.effect(() => toolHost.tools.register({
