@@ -313,6 +313,7 @@ export function apply(ctx: Context, options: Config = {}): void {
     async execute(args, exec) {
       const input = record(args)
       const signal = AbortSignal.any([exec.signal, lifetime.signal])
+      signal.throwIfAborted()
       try {
         const value = await runtime.call(String(input?.operation), input?.payload as Json, signal)
         if (input?.operation === 'recall' && exec.agent) {
@@ -321,8 +322,11 @@ export function apply(ctx: Context, options: Config = {}): void {
         }
         return value
       } catch (error) {
-        const code = signal.aborted ? 'cancelled' : error instanceof RuntimeError ? error.code : 'failed'
-        throw Object.assign(new RuntimeError(code, `Respire Runtime: ${code}. For any submitted write, the outcome may be unknown; verify read-only before any explicit retry.`, error instanceof RuntimeError ? error.status : undefined), { cause: error })
+        const code = error instanceof RuntimeError ? error.code : signal.aborted ? 'cancelled' : 'failed'
+        if (!['timeout', 'transport_error', 'invalid_json', 'http_error', 'cancelled'].includes(code)) throw error
+        const warning = WRITE_OPERATIONS.has(String(input?.operation))
+          ? ' For any submitted write, the outcome may be unknown; verify read-only before any explicit retry.' : ''
+        throw Object.assign(new RuntimeError(code, `Respire Runtime: ${code}.${warning}`, error instanceof RuntimeError ? error.status : undefined), { cause: error })
       }
     },
   }))

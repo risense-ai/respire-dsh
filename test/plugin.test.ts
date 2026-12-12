@@ -5,6 +5,8 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { apply, Config } from '../lib/index.js'
 import { containsSecret, recallText, storeText } from '../lib/memory.js'
+import { MemoryRuntime } from '../lib/runtime.js'
+import { RuntimeError } from '../vendor/respire-runtime-client.mjs'
 
 const hit = { id: 'abcdef01-0000-4000-8000-000000000000', title: '项目使用原生插件', score: 0.82 }
 const human = text => createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
@@ -234,6 +236,8 @@ test('shell guard keeps checking inspector commands that execute code', async ()
     'find . -exec curl -XPOST http://127.0.0.1:15169/v1/memories \\;',
     'git -c alias.send="!curl -XPOST http://127.0.0.1:15169/v1/memories" send',
     "git grep --open-files-in-pager='curl -XPOST http://127.0.0.1:15169/v1/memories' text",
+    "git grep -O'curl -XPOST http://127.0.0.1:15169/v1/memories' text",
+    "git grep -O 'curl -XPOST http://127.0.0.1:15169/v1/memories' text",
     ...['sed', 'awk'].flatMap(inspector => ['-f program', '--file=program', '--file program'].map(flag =>
       `${inspector} ${flag} 'curl -XPOST http://127.0.0.1:15169/v1/memories'`)),
     "sed 'e curl -XPOST http://127.0.0.1:15169/v1/memories' docs/notes.md",
@@ -304,6 +308,152 @@ test('shell guard uses the configured Runtime host and port for opaque write pat
     ]) assert.equal((await h.tool(name, { cmd: command })).kind, 'allow', command)
   }
   assert.equal(h.calls.length, 0)
+  await h.ctx.fiber.dispose()
+})
+
+test('shell guard detects split memory literals without relying on the Runtime authority', async () => {
+  const h = harness()
+  for (const path of [
+    '"/v1/" + "memo" + "ries"',
+    '"/v1/mem" "ories"',
+    '"/v" + "1/mem" + "ories/id"',
+    '"/v""1/mem""ories"',
+  ]) {
+    for (const command of [
+      `python -c 'import requests; requests.post("https://other.example.test" + ${path})'`,
+      `node -e 'fetch("https://other.example.test" + ${path}, {method:"POST"})'`,
+    ]) assert.equal((await h.tool('bash', command)).kind, 'deny', command)
+  }
+  assert.equal(h.dispatched.length, 0)
+  await h.ctx.fiber.dispose()
+})
+
+test('shell guard detects standard HTTP and raw network writes while preserving reads', async () => {
+  const h = harness({ runtimeUrl: 'https://runtime.example.test:18443' })
+  for (const [host, port, path] of [
+    ['other.example.test', 18080, '/v1/memories'],
+    ['runtime.example.test', 18443, '/opaque'],
+    ['127.0.0.1', 15169, '/opaque'],
+  ]) {
+    const url = `http://${host}:${port}${path}`
+    for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
+      for (const command of [
+        `python -c 'import urllib.request; urllib.request.urlopen(urllib.request.Request("${url}", method="${method}"))'`,
+        `python -c 'import http.client; c=http.client.HTTPConnection("${host}", ${port}); c.request("${method}", "${path}")'`,
+        `python -c 'import http.client; c=http.client.HTTPConnection("${host}", ${port}); c.request("${method.slice(0, 2)}" "${method.slice(2)}", "${path}")'`,
+        `python -c 'import socket; s=socket.create_connection(("${host}", ${port})); s.sendall(b"${method} ${path} HTTP/1.1\\r\\n\\r\\n")'`,
+        ...['nc', 'ncat', 'socat'].map(client =>
+          `printf '${method} ${path} HTTP/1.1\\r\\n\\r\\n' | ${client} ${client === 'socat' ? `- TCP:${host}:${port}` : `${host} ${port}`}`),
+      ]) assert.equal((await h.tool('bash', command)).kind, 'deny', command)
+    }
+    for (const call of [
+      `urllib.request.urlopen("${url}", data=b"body")`,
+      `urllib.request.urlopen("${url}", b"body")`,
+      `urllib.request.urlopen(urllib.request.Request("${url}", data=b"body"))`,
+    ]) assert.equal((await h.tool('bash', `python -c 'import urllib.request; ${call}'`)).kind, 'deny', call)
+  }
+  assert.equal(h.dispatched.length, 0)
+  for (const command of [
+    'python -c \'import urllib.request; urllib.request.urlopen("https://runtime.example.test:18443/v1/memories")\'',
+    'python -c \'import http.client; c=http.client.HTTPConnection("runtime.example.test", 18443); c.request("GET", "/v1/memories")\'',
+    "printf 'GET /v1/memories HTTP/1.1\\r\\n\\r\\n' | nc runtime.example.test 18443",
+    "printf 'POST /opaque HTTP/1.1\\r\\n\\r\\n' | nc runtime.example.test 184430",
+    "printf 'POST /opaque HTTP/1.1\\r\\n\\r\\n' | ncat prefixruntime.example.test 18443",
+    "printf 'POST /opaque HTTP/1.1\\r\\n\\r\\n' | socat - TCP:other.example.test:18443",
+    'python -c \'import urllib.request; urllib.request.urlopen("https://api.example.com/v1/models", data=b"body")\'',
+  ]) assert.equal((await h.tool('bash', command)).kind, 'allow', command)
+  assert.equal(h.calls.length, 0)
+  await h.ctx.fiber.dispose()
+})
+
+test('shell guard restores legacy rsrs write detection and preserves CLI reads', async () => {
+  const h = harness()
+  for (const executable of ['rsrs', 'rsrs.exe', 'rsrs.cmd', '& "C:\\tools\\rsrs.exe"']) {
+    for (const operation of ['remember', 'update', 'retitle', 'attach', 'extract', 'forget', 'restore']) {
+      const command = `${executable} --client-only ${operation} fact`
+      assert.equal((await h.tool('powershell', command)).kind, 'deny', command)
+    }
+  }
+  assert.equal(h.dispatched.length, 0)
+  for (const command of [
+    'rsrs --client-only recall topic --json',
+    'rsrs.exe --client-only show abcdef01 --json',
+    'rsrs.cmd --client-only prompt',
+    "rg 'rsrs remember' README.md",
+  ]) assert.equal((await h.tool('bash', command)).kind, 'allow', command)
+  await h.ctx.fiber.dispose()
+})
+
+test('shell guard allows read-only POST routes without exempting mutations or mixed targets', async () => {
+  const h = harness({ runtimeUrl: 'https://runtime.example.test:18443' })
+  for (const route of ['recall', 'candidates', 'resolve', 'receipts/create-1']) {
+    const url = `https://runtime.example.test:18443/v1/memories/${route}`
+    for (const command of [
+      `curl -X POST ${url} -d '{"query":"topic"}'`,
+      `curl --json @body.json ${url}`,
+      `curl -d@body.json http://127.0.0.1:15169/v1/memories/${route}`,
+      `python -c 'import requests; requests.post("${url}", json={"query":"topic"})'`,
+    ]) assert.equal((await h.tool('bash', command)).kind, 'allow', command)
+    for (const command of [
+      ...['-XPUT', '-sXPATCH', '-XDELETE', '-X DELETE', '-Tbody.json', '--upload-file body.json'].map(flags => `curl ${flags} ${url}`),
+      `curl -XPOST ${url}/retitle -d@body.json`,
+      `curl -XPOST ${url} -d@body.json; curl -XPOST https://runtime.example.test:18443/v1/memories -d@body.json`,
+      `curl -XPOST ${url} -d@body.json; curl -XPOST https://runtime.example.test:18443/opaque -d@body.json`,
+    ]) {
+      assert.equal((await h.tool('bash', command)).kind, 'deny', command)
+    }
+  }
+  for (const route of ['recall-evil', 'resolve/id', 'candidates/retitle', 'receipts']) {
+    const command = `curl -XPOST https://runtime.example.test:18443/v1/memories/${route} -d@body.json`
+    assert.equal((await h.tool('bash', command)).kind, 'deny', command)
+  }
+  assert.equal(h.calls.length, 0)
+  await h.ctx.fiber.dispose()
+})
+
+test('foreground Runtime tool rethrows validation failures without an unknown-write warning', async () => {
+  const h = harness()
+  for (const [args, code] of [
+    [{ operation: 'missing', payload: {} }, 'invalid_arguments'],
+    [{ operation: 'remember', payload: null }, 'invalid_arguments'],
+    [{ operation: 'update', payload: { id: 'invalid' } }, 'invalid_id'],
+    [{ operation: 'remember', payload: { content: 'fact', importance: 'important' } }, 'parent_required'],
+    [{ operation: 'remember', payload: { content: 'password=PRIVATE_CANARY' } }, 'contains_secret'],
+  ]) {
+    await assert.rejects(h.tool('respire_memory', args), error => {
+      assert.equal(error.code, code)
+      assert.doesNotMatch(error.message, /outcome may be unknown/)
+      assert.equal(error.cause, undefined)
+      return true
+    })
+  }
+  assert.equal(h.calls.length, 0)
+  await h.ctx.fiber.dispose()
+})
+
+test('foreground Runtime tool warns only for uncertain write errors and preserves their causes', async t => {
+  const h = harness()
+  const call = t.mock.method(MemoryRuntime.prototype, 'call')
+  for (const code of ['timeout', 'transport_error', 'invalid_json', 'http_error', 'cancelled', 'invalid_arguments', 'invalid_id', 'parent_required', 'contains_secret', 'scope_mismatch', 'invalid_response', 'failed']) {
+    const original = new RuntimeError(code, `detail: ${code}`, code === 'http_error' ? 503 : undefined)
+    call.mock.mockImplementation(async () => { throw original })
+    for (const operation of ['remember', 'update', 'retitle', 'recall']) {
+      await assert.rejects(h.tool('respire_memory', { operation, payload: {} }), error => {
+        const uncertain = ['timeout', 'transport_error', 'invalid_json', 'http_error', 'cancelled'].includes(code)
+        assert.equal(error.code, code)
+        assert.equal(error.status, original.status)
+        if (uncertain) {
+          assert.equal(error.cause, original)
+          if (operation === 'recall') assert.doesNotMatch(error.message, /outcome may be unknown/)
+          else assert.match(error.message, /outcome may be unknown/)
+        } else assert.equal(error, original)
+        return true
+      })
+    }
+  }
+  const original = new TypeError('invalid payload')
+  call.mock.mockImplementation(async () => { throw original })
+  await assert.rejects(h.tool('respire_memory', { operation: 'remember', payload: {} }), error => error === original)
   await h.ctx.fiber.dispose()
 })
 

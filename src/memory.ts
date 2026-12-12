@@ -51,13 +51,16 @@ export function memoryWrite(command: unknown, runtimeUrl?: string): boolean {
   const inspection = command.replace(/'[^']*'|"(?:\\.|[^"\\$`])*"/g, '')
   const inspector = /^\s*(rg|grep|cat|git|head|tail|ls|find|jq|sed|awk)\b/i.exec(inspection)?.[1]?.toLowerCase()
   const executes = /(?:^|\s)(?:--(?:pre|hostname-bin)(?:=|\s)|-(?:exec(?:dir)?|ok(?:dir)?|delete|fprint(?:0|f)?|fls)\b)/i.test(inspection)
-    || inspector === 'git' && (!/^\s*git\s+(?:grep|diff|show|log|status|blame|ls-files|ls-tree)\b/i.test(inspection) || /--(?:ext-diff|textconv|paginate|open-files-in-pager)\b/i.test(inspection))
+    || inspector === 'git' && (!/^\s*git\s+(?:grep|diff|show|log|status|blame|ls-files|ls-tree)\b/i.test(inspection) || /--(?:ext-diff|textconv|paginate|open-files-in-pager)\b|(?:^|\s)-O/i.test(inspection))
     || inspector === 'sed' && /(?:^|\s)(?:-[a-z]*[if]\b|--file(?:=|\s))|(?:^|[^a-z])[ew]\b|s([^\w\s]).*?\1.*?\1[gpIM\d]*[ew]/i.test(command)
     || inspector === 'awk' && /(?:^|\s)(?:-f\b|--file(?:=|\s))|\bsystem\s*\(|[|>]/.test(command)
   if (inspector && !/['";&|`$<>()\r\n]/.test(inspection) && !executes) return false
 
+  if (/\brsrs(?:\.exe|\.cmd)?\b/i.test(command)
+    && /\b(?:remember|update|retitle|attach|extract|forget|restore)\b/i.test(command)) return true
+
   // Join adjacent Python method literals before removing their quotes.
-  const text = command.replace(/((?:\b(?:requests|httpx)\.request\s*\(|\bmethod\s*=)(?:\s|#[^\r\n]*[\r\n])*)((?:(['"])[a-z]*\3(?:\s|#[^\r\n]*[\r\n])*)+)/gi,
+  const text = command.replace(/((?:\b(?:[\w.]+\.)?request\s*\(|\bmethod\s*=)(?:\s|#[^\r\n]*[\r\n])*)((?:(['"])[a-z]*\3(?:\s|#[^\r\n]*[\r\n])*)+)/gi,
     (_, prefix: string, literals: string) => prefix + literals.replace(/#[^\r\n]*|['"\s]/g, ''))
     .replace(/['"]/g, '').replace(/\\/g, '/').replace(/%2f/gi, '/')
   const httpClient = /\b(?:curl(?:\.exe)?|wget(?:\.exe)?|Invoke-RestMethod|Invoke-WebRequest|irm|iwr)\b|\bhttps?(?:\.exe)?(?=\s)/i
@@ -65,17 +68,29 @@ export function memoryWrite(command: unknown, runtimeUrl?: string): boolean {
   const writeOption = /(?:^|\s)(?:--(?:request|method)(?:=|\s+)(?:POST|PUT|PATCH|DELETE)\b|-Method\s+(?:POST|PUT|PATCH|DELETE)\b|--(?:data(?:-raw|-binary|-urlencode|-ascii)?|json|form(?:-string)?|upload-file|post-data|post-file)(?==|\s|$)|-Body\b)/i.test(text)
     || /(?:^|\s)-[012346aBfgGiIjJklLMnNOpqRsSvVZ#]*(?:[dFT]|X\s*(?:POST|PUT|PATCH|DELETE)\b)/.test(text)
     || /\bhttps?(?:\.exe)?\s+(?:POST|PUT|PATCH|DELETE)\b/i.test(text)
-  const scriptWrite = (httpClient.test(inspection) || /\b(?:python[\d.]*|py|node(?:js)?|deno|bun)(?:\.exe)?\b/i.test(inspection))
+  const networkClient = /\b(?:urllib\.request|http\.client|socket|nc|ncat|socat)(?:\.exe)?\b/i.test(text)
+  const scriptWrite = (httpClient.test(inspection) || networkClient || /\b(?:python[\d.]*|py|node(?:js)?|deno|bun)(?:\.exe)?\b/i.test(inspection))
     && /\bmethod\s*[:=](?:\s|#[^\r\n]*[\r\n])*(?:POST|PUT|PATCH|DELETE)\b/i.test(text)
-    || /\.(?:post|put|patch|delete)\s*\(|\b(?:requests|httpx)\.request\s*\((?:\s|#[^\r\n]*[\r\n])*(?:POST|PUT|PATCH|DELETE)\b/i.test(text)
-  if (!(httpClient.test(text) && writeOption) && !scriptWrite) return false
+    || /\.(?:post|put|patch|delete)\s*\(|\b(?:[\w.]+\.)?request\s*\((?:\s|#[^\r\n]*[\r\n])*(?:POST|PUT|PATCH|DELETE)\b/i.test(text)
+    || networkClient && (/\b(?:POST|PUT|PATCH|DELETE)\s+\S+\s+HTTP\/1\.[01]\b/i.test(command)
+      || /\b(?:urlopen|Request)\s*\([^)]*\bdata\s*=|\b(?:urlopen|Request)\s*\([^,]+,\s*b['"]/i.test(command))
+  if (!(httpClient.test(command) && writeOption) && !scriptWrite) return false
 
-  // Keep separated segments visible (variables, printf, and script concatenation).
-  const memoryPath = /\/memories\b/i.test(text) || /\bv1\b/i.test(text) && /\bmemories\b/i.test(text)
-  if (memoryPath || /:15169\b/.test(text)) return true
+  // Join literal path fragments without changing command-option parsing.
+  let target = command.replace(/['"]\s*\+\s*['"]|(['"])\s+\1/g, '')
+    .replace(/['"]/g, '').replace(/\\/g, '/').replace(/%2f/gi, '/')
+  // These POST endpoints only read. Remove their URLs, leaving any other targets visible.
+  if (!/\b(?:PUT|PATCH|DELETE)\b|(?:^|\s)-[012346aBfgGiIjJklLMnNOpqRsSvVZ#]*(?:X(?:PUT|PATCH|DELETE)\b|T)|--upload-file\b|\.(?:put|patch|delete)\s*\(/i.test(text)) {
+    target = target.replace(/https?:\/\/[^\s/]+\/v1\/memories\/(?:recall|candidates|resolve|receipts\/[^\s/?,;|&(){}]+)(?:\?[^\s;|&(){}]*)?(?=$|[\s,;|&(){}])/gi, '')
+  }
+  const memoryPath = /\/memories\b/i.test(target) || /\bv1\b/i.test(target) && /\bmemories\b/i.test(target)
+  if (memoryPath || /\b15169\b/.test(target)) return true
   if (!runtimeUrl) return false
-  const host = new URL(runtimeUrl).host.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  return new RegExp(`(?:^|[^\\w.:-])${host}(?=$|[^\\w.:-])`, 'i').test(text)
+  const url = new URL(runtimeUrl)
+  const host = url.host.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const hostname = url.hostname.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const port = url.port || (url.protocol === 'https:' ? '443' : '80')
+  return new RegExp(`(?:^|[^\\w.:-])${host}(?=$|[^\\w.:-])|(?:^|[^\\w.-])${hostname}[\\s,:]+${port}(?=$|[^\\w.:-])`, 'i').test(target)
 }
 
 export const STORE_PREFIX = /^(?:记|存|记录|记住|remember)\s*[:：]\s*/i
