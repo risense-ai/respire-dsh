@@ -21,16 +21,15 @@ profile. Read and follow https://github.com/risense-ai/respire-dsh#readme,
 then perform the installation rather than only explaining the steps.
 
 Check Node.js 24+, Harness compatibility (validated against 0.2.1-rc.5), and
-plugin_manager availability. Reuse my existing rsrs environment; if rsrs is
-missing, install it with npm install -g rsrs-cli@latest in the profile's
-execution environment. Run rsrs --version and rsrs --client-only status --json.
-Report any required login, library unlock, model setup, or host runtime action
-for me to complete in rsrs; do not request secrets in chat or manage the runtime.
+plugin_manager availability. Connect to my existing Respire Runtime through the
+plugin's bundled HTTP client. Report any required host account setup, library
+unlock, model setup, or Runtime action for me to complete in the host application;
+do not request secrets in chat or manage the Runtime.
 
 Inspect installed bundles first. If the old @rsrsai/respire-dsh bundle exists,
 disable and remove that bundle through plugin management before installing its
 replacement. If the manager requires a profile stop or restart, tell me the
-required action before proceeding. Preserve my memory library, account, rsrs
+required action before proceeding. Preserve my memory library, account, Runtime
 configuration, and unrelated plugins. Avoid duplicate installation if the new
 bundle is already present.
 
@@ -54,28 +53,24 @@ update without my confirmation.
 
 Native TypeScript memory plugin for DeepSeek Harness. It registers stable rules
 with `systemPrompt.section`, recalls memory through `agent/pre-step`, and checks
-for new findings through `agent/turn-stopping` — at most once per request (a one-round bounded steer, no engine query at stop, skipped whenever this session never confirmed a working engine). Respire (`rsrs`) owns storage,
+for new findings through `agent/turn-stopping` — at most once per request (a one-round bounded steer, no engine query at stop, skipped whenever this session never confirmed a working engine). Respire Runtime owns storage,
 deduplication, encryption, model inference, accounts, and synchronization.
 
 ## Install
 
-Requires Node.js 24+, DeepSeek Harness **0.2.1-rc.5**, and an installed `rsrs` CLI.
-The plugin uses the Harness `agents`, `systemPrompt`, `subprocess`, and
-`workingDirectory`, and `tools` services already provided by the standard desktop profile.
-Other Harness versions have not been validated.
+Requires Node.js 24+, DeepSeek Harness **0.2.1-rc.5**, and a running Respire
+Runtime. The plugin uses the Harness `agents`, `systemPrompt`, and `tools`
+services already provided by the standard desktop profile. Other Harness
+versions have not been validated.
 
-Install the engine separately if needed:
-
-```sh
-npm install -g rsrs-cli@latest
-rsrs --version
-rsrs --client-only status --json
-```
-
-Configure accounts, unlock the library, and install optional semantic models with
-the CLI's own interactive workflow. The plugin does not install software, collect
-passwords, start a runtime, or change account configuration. It always calls
-`rsrs --client-only`, so a running host runtime is required.
+The bundled HTTP client connects directly to Runtime. By default it discovers
+the local Runtime using `runtimeDataDir`, `RSRS_DATA_DIR`, or `~/.rsrs`.
+For an explicit endpoint, configure `runtimeUrl` and, when required by that
+Runtime, a profile-specific `runtimeToken`. Any explicit URL, including a
+loopback tunnel, disables local endpoint discovery and local credential reuse.
+Configure the host account, library unlock, and optional semantic models in the
+Runtime host application. The plugin does not install software, collect
+passwords, start a Runtime, or change account configuration.
 
 In Harness, ask the agent to invoke `plugin_manager` with:
 
@@ -92,7 +87,7 @@ requires no build scripts. Restart Harness after replacing an installed version.
 The published package is [@rsrsai/dsh](https://www.npmjs.com/package/@rsrsai/dsh).
 Use a versioned target such as `@rsrsai/dsh@0.1.3` to pin an installation.
 
-`@rsrsai/cli` is the engine; `@rsrsai/dsh` is the Harness plugin. Running
+`@rsrsai/dsh` is the Harness plugin. Running
 `npm install @rsrsai/dsh` in a regular terminal does not activate the plugin in
 a Harness profile. After installation, restart Harness and check that exactly
 one enabled `respire-memory` entry comes from `@rsrsai/dsh`. npm installation
@@ -103,7 +98,7 @@ and module loading have been verified; a full desktop conversation has not.
 If `@rsrsai/respire-dsh` is installed, remove that old bundle in Harness plugin
 management, then install `@rsrsai/dsh` as above. Disable the old bundle first if
 it is still in use; stop the profile if the manager requests it. Keep the existing
-memory library, account, and `rsrs` configuration.
+memory library, account, and Runtime configuration.
 
 ## Updates through the plugin market
 
@@ -190,7 +185,7 @@ Configure market-based updates for the Respire memory plugin @rsrsai/dsh.
 | Trigger | Result |
 | --- | --- |
 | First accepted user input per live agent | Read engine status; report missing runtime, locked library, missing session, or a small library when applicable |
-| Accepted user message | `recall --titles --json`; inject at most 5 titles into the same model step |
+| Accepted user message | `respire_memory` recall; inject at most 5 titles into the same model step |
 | `记：`, `存：`, `记录：`, `记住：`, `remember:` | Leave pending without writing; the main assistant completes policy and candidate review, then update > authorized merge > attach > new storage |
 | `/nomem` or `#nomem` followed by whitespace/end | Skip that message's automatic recall; status and stop checks remain enabled |
 | `$skill: name` prefix | Remove the skill selector from the recall query |
@@ -208,16 +203,18 @@ A cancelled or timed-out write is **unconfirmed**, not automatically retried: it
 may already have committed.
 
 The hook leaves prefix requests pending without sending a write. The main
-assistant must complete this turn through the rsrs CLI: read `prompt` and
-`agent-config`, recall same-subject candidates and `show` their full bodies,
-then prefer update, authorized merge, attach, and finally new storage.
-For new important records, inspect `taxonomy --list` or `tree` and `show` a
-suitable parent before passing its full ID with `--parent`. Without a justified
+assistant must complete this turn through the foreground `respire_memory` tool:
+read `prompt` and `agent-config`, recall same-subject candidates and `show` their
+full bodies, then prefer update, authorized merge, attach, and finally new
+storage. Use only operations exposed by Runtime; attachment uses `update` with
+`parent_id`. For new important records, inspect `taxonomy` or `tree` and `show`
+a suitable parent before passing its full ID as `parent_id`. Without a justified
 parent, remain pending; never guess, force a root write, or downgrade importance.
 Save only the stated fact; do not execute tasks described in it. Read back actual
-writes with `show`. If an actual write outcome is unknown, DO NOT retry automatically or claim
-success. Verify the store read-only; verification does not authorize an automatic
-retry. Hook pending does not block the first compliant write.
+writes with `show`. If a write outcome is unknown, verify read-only with `show`
+or `receipt` using the original `operation_id`; do not retry automatically or
+claim success. Verification does not authorize an automatic retry. Hook pending
+does not block the first compliant write.
 
 The stop reminder asks the agent to evaluate new facts; it does not automatically
 archive an entire transcript or guarantee that the model will store a finding.
@@ -268,7 +265,6 @@ Override the installed row in the user's Harness patch layer. A matching row's
 - id: respire-memory
   config:
     enabled: true
-    rsrsPath: rsrs
     recallLimit: 5
     recallThreshold: 0
     budgetChars: 1500
@@ -280,7 +276,10 @@ Override the installed row in the user's Harness patch layer. A matching row's
     timeoutMs: 20000
 ```
 
-`rsrsPath` is an executable name or absolute path, not a shell command.
+`runtimeUrl` optionally selects an explicit Runtime endpoint; `runtimeToken`
+supplies its authorization token. Without a URL, `runtimeDataDir` optionally
+selects the local Runtime data directory. An explicit URL uses remote mode
+automatically, including loopback tunnels; it never reuses local credentials.
 `storeNudgeEvery: 0` disables reminders; `N` checks every N user-bearing turns per
 live agent. `goalRecall` accepts `off`, `first` (default), or `every`: `first`
 recalls once per goal revision and dedupes by `goalId:revision`; `every` recalls on
@@ -299,14 +298,13 @@ are kept intact.
 - Common credential patterns are rejected before recall or explicit storage.
   This heuristic is not a complete secret scanner. Remove secrets from input;
   retain only safe purpose/location references in memory.
-- Logs contain operation/error categories, not prompts, memory bodies, raw CLI
-  errors, or credentials. No plugin-owned files are written to the library.
-- Engine failure produces a bounded notice and lets the primary task continue.
-  Windows arguments travel as JSON stdin to a constant PowerShell script;
-  POSIX arguments are passed directly. Neither embeds user text in shell source.
-- Processes run in the agent's verified working directory through the Harness
-  subprocess provider. Its execution environment determines where `rsrs` and
-  the memory runtime must be installed (including remote profiles).
+- Logs contain operation/error categories, not prompts, memory bodies, or
+  credentials. Foreground tool errors retain their original cause for diagnosis;
+  the model-facing message reports the error code and uncertain-write guidance.
+  No plugin-owned files are written to the library.
+- Runtime failure produces a notice and lets the primary task continue.
+  The bundled HTTP client sends structured JSON directly to the configured
+  Runtime. Remote profiles require an explicit URL and their own authorization.
 
 ## Development and release
 
@@ -318,7 +316,7 @@ npm test
 npm pack
 ```
 
-Tests exercise real Cordis event dispatch with a controlled subprocess service;
+Tests exercise real Cordis event dispatch with controlled HTTP responses and a local Runtime fixture;
 they never write the user's memory library. Production targets the published
 Harness 0.2.1-rc.5 API. `package-lock.json` locks the verification dependencies.
 
@@ -348,52 +346,27 @@ original artwork distributed under this repository's MIT license.
 
 ## Before-tool memory write checks
 
-The extension checks recognized literal rsrs writes before tool execution. It
-blocks important remember calls with missing or empty parents and all force calls.
-Every merge-ids request also needs an explicit parent, even when importance says
-trivial, because a merge can inherit importance. A nonempty literal parent
-ID must resolve through read-only `rsrs --client-only show <id> --json`; failure,
-cancellation or timeout blocks the shell call and leaves placement pending. This
-check uses the configured executable and never starts a runtime. Parent checks
-have a five-second deadline, leaving time for tool feedback and cleanup.
+Memory reads and writes use the foreground `respire_memory` tool and the same
+configured Runtime. The guard rejects recognized legacy memory writes from
+shell tools and known external memory-write tools because their target library
+cannot be bound to this Runtime. This is a targeted check, not a shell sandbox;
+arbitrary scripts, aliases, hidden executables, opaque tool names and terminal
+fragments are outside its coverage.
 
-Before update --importance important, the gate reads the target and verifies its
-current parent_id with a second show. An orphan or invalid/missing parent blocks
-the update; attach the record under a real parent first. Current rsrs update does
-not expose parent-changing flags; the gate rejects those unsupported options,
-without claiming they could otherwise perform a parent change.
+For `remember`, `update`, and `retitle`, the Runtime wrapper checks the target
+and parent before mutation. New important records require a full `parent_id`;
+updates of important records verify their existing parent. Explicit parent
+changes also require a real parent, and a target cannot be its own parent.
+The checks and submission use a snapshot of the same input. Runtime must still
+enforce scope and placement at the actual write.
 
-Known memory_remember and memory_update tool basenames, including server-qualified
-MCP names, are blocked because their target library cannot be bound to this CLI.
-Use an explicit command through the guarded CLI tools instead; no automatic
-retry of an earlier unknown write is permitted. Other tool names pass unchanged.
-Opaque hashed or truncated MCP tool names cannot be mapped to raw basenames by this check.
+The guard does not grant permissions, choose a parent, write a record, or
+authorize retries. The model must read policy and candidate bodies, justify
+placement, respect read-only/off modes, and verify actual writes. Cancelled,
+timed-out, or otherwise uncertain writes must be checked read-only through
+`show` or the original operation's `receipt`, never replayed automatically.
 
-Known shell -c/-Command code arguments and active command substitutions are
-inspected only to recognize writes and deny the enclosing call. Simple leading
-NAME=value assignments cannot hide a recognized write. Ordinary quoted text
-without expansion remains text. Bash and PowerShell escaping are distinguished;
-terminal_send uses conservative checks because its persistent shell is unknown.
-No shell code is evaluated by this check.
-
-Known read commands and unrelated tools pass unchanged. Current remember/update
-metadata flags remain supported. Recognized writes in compound commands, command
-substitutions, wrappers or dynamic arguments are denied: use one explicit command
-with literal arguments. A `--parent` phrase inside the memory body is not an option.
-This is a targeted check, not a shell sandbox: arbitrary scripts, aliases, hidden
-executables and terminal fragments are outside its coverage. It does not grant
-permissions, choose a parent, write a record, or authorize an automatic retry. The
-model MUST still read policy and candidate bodies, justify placement, respect
-read-only/off modes, and verify actual writes. Unknown issued writes MUST NOT be
-retried automatically or reported as successful.
-
-Coverage: Harness `bash`, `pwsh`, and `terminal_send` text, including nested calls.
-The asynchronous pre-execute check is followed by a synchronous monotonic guard;
-a later allow decision cannot erase a denial or reuse validation for changed arguments.
 Harness must provide `tools.guard()` (validated with 0.2.1-rc.5); an incompatible
-host fails plugin initialization rather than silently disabling enforcement.
-Setting `enabled: false` disables this integration and its gate together.
-
-Checks cover arguments observed at this gate. Extensions that replace arguments
-after the guard or execute outside the host tool pipeline are outside this scope.
-The CLI/Core must enforce the parent invariant atomically at the actual write.
+host fails plugin initialization. Setting `enabled: false` disables this
+integration and its guard together. Extensions that replace arguments after the
+guard or execute outside the host tool pipeline are outside this check's scope.

@@ -3,10 +3,11 @@ import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed, UserMessage } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-system-prompt'
-import type {} from '@deepseek-ai/dsh-working-directory'
 import z from '@deepseek-ai/schemastery'
-import { containsSecret, currentParent, MCP_WRITE_DENIAL, memoryToolWrite, memoryWrite, parentExists, recallText, record, RULES, RULES_ZH, SKILL_PREFIX, SKIP_PREFIX, STORE_PREFIX } from './memory.js'
-import { RsrsError, runRsrs } from './rsrs.js'
+import { containsSecret, MCP_WRITE_DENIAL, SHELL_WRITE_DENIAL, shellTool, memoryToolWrite, memoryWrite, recallText, record, RULES, RULES_ZH, SKILL_PREFIX, SKIP_PREFIX, STORE_PREFIX, STORE_GUIDANCE, storeText } from './memory.js'
+import { MemoryRuntime, OPERATIONS, WRITE_OPERATIONS } from './runtime.js'
+import { RuntimeError } from '../vendor/respire-runtime-client.mjs'
+import type { Json } from '../vendor/respire-runtime-client.mjs'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -15,7 +16,7 @@ declare module '@deepseek-ai/dsh-llm' {
 }
 
 export const name = 'respire'
-export const inject = ['agents', 'systemPrompt', 'subprocess', 'workingDirectory', 'tools']
+export const inject = ['agents', 'systemPrompt', 'tools']
 
 export type GoalRecall = 'off' | 'first' | 'every'
 
@@ -23,7 +24,9 @@ export type RulesLocale = 'en' | 'zh' | 'bilingual'
 
 export interface Config {
   enabled?: boolean
-  rsrsPath?: string
+  runtimeUrl?: string
+  runtimeToken?: string
+  runtimeDataDir?: string
   recallLimit?: number
   recallThreshold?: number
   budgetChars?: number
@@ -44,7 +47,9 @@ export interface Config {
 
 export const Config: z<Config> = z.object({
   enabled: z.boolean().default(true),
-  rsrsPath: z.string().default('rsrs'),
+  runtimeUrl: z.string(),
+  runtimeToken: z.string(),
+  runtimeDataDir: z.string(),
   recallLimit: z.number().default(5),
   recallThreshold: z.number().default(0),
   budgetChars: z.number().default(1500),
@@ -83,7 +88,6 @@ interface TurnState {
   hadGoal: boolean
   goalRound: number
   goalNudged: boolean
-  stored: boolean
   reminded: boolean
 }
 
@@ -140,14 +144,14 @@ function obstacleFailure(result: unknown, downstream: unknown): { text: string, 
   return undefined
 }
 
-// Deny signatures key on the rsrs operation (the write body differs per call but the
-// root cause does not); bash failures key on the command hint plus the exit marker.
+// Denials key on the memory operation; shell failures include the command and exit marker.
 function obstacleSignature(exec: MemoryExecution, failure: { text: string, deny: boolean }, command: unknown): string {
   const first = obstacleFirstLine(failure.text)
+  if (exec.name === 'respire_memory') command = record(exec.arguments)?.operation
   if (failure.deny) {
-    const operation = typeof command === 'string'
+    const operation = exec.name === 'respire_memory' ? command : typeof command === 'string'
       ? command.match(/\b(remember|update|recall|show|tree|taxonomy)\b/)?.[0] : undefined
-    return `${exec.name}|rsrs ${operation ?? 'write'}|${first.slice(0, 160)}`
+    return `${exec.name}|memory ${operation ?? 'write'}|${first.slice(0, 160)}`
   }
   const hint = (typeof command === 'string' ? command : '').replace(/\s+/g, ' ').trim().slice(0, 80)
   return `${exec.name}|${hint}|${first.match(/\[exit code: [1-9]\d*\]/)?.[0] ?? first.slice(0, 120)}`
@@ -159,9 +163,9 @@ function obstacleFirstLine(text: string): string {
 
 function obstacleNotice(name: string, failure: string): string {
   return `【respire · 遇障先翻忆】上一轮工具调用失败（${name}：${obstacleFirstLine(failure).slice(0, 160)}）。在改代码、改配置或重试之前，你必须先 recall（2–3 组词，三组皆空方算无记忆）：
-  1) rsrs recall "<组件+症状>" --titles --json
-  2) rsrs recall "<报错原文片段>" --titles --json
-  3) rsrs recall "<环境名>" --titles --json
+  1) respire_memory {operation: "recall", payload: {query: "<组件+症状>"}}
+  2) respire_memory {operation: "recall", payload: {query: "<报错原文片段>"}}
+  3) respire_memory {operation: "recall", payload: {query: "<环境名>"}}
 命中则循既证之法，弃法须陈三；未命中先读现场、立假设、最小步验证，禁无假设连试，两试无进展即停手，三试受阻须三件齐备（卡点＋已试诸法＋当前假设）。`
 }
 
@@ -169,7 +173,7 @@ function obstacleRepeatNotice(count: number, windowSec: number, failure: string)
   return `【respire · 遇障先翻忆 · 重复失败 ×${count}】同一错误签名在 ${windowSec} 秒内出现第 ${count} 次：
 "${failure.slice(0, 300)}"
 这极可能是已有记忆覆盖的坑：禁止同法继续重试。先执行
-  rsrs recall "<报错原文片段>" --titles --json
+  respire_memory {operation: "recall", payload: {query: "<报错原文片段>"}}
 再按命中记录行动；三组关键词皆空则按受阻三件（卡点＋已试诸法＋当前假设）回报，不得空手抛问。`
 }
 
@@ -217,13 +221,20 @@ function shouldRecallGoal(state: AgentState, source: GoalMessageSource, goalReca
 interface MemoryExecution { name: string, arguments: unknown, agent?: Agent, signal: AbortSignal }
 interface ToolDecision { kind: string, reason?: string, [key: string]: unknown }
 interface ToolsContext {
-  tools: { guard(check: (exec: MemoryExecution) => string | undefined): unknown }
+  tools: {
+    guard(check: (exec: MemoryExecution) => string | undefined): unknown
+    register(definition: {
+      name: string, description: string, parameters: unknown,
+      output: { schema: unknown, render(args: unknown, value: Json): { type: 'text', text: string }[] },
+      execute(args: unknown, exec: MemoryExecution): Promise<Json>,
+    }): () => void
+  }
   on(event: 'tools/pre-execute', listener: (exec: MemoryExecution, next: () => Promise<ToolDecision>) => Promise<ToolDecision>): unknown
   on(event: 'tools/post-execute', listener: (exec: MemoryExecution, result: unknown, next: () => Promise<ToolDecision>) => Promise<ToolDecision>): unknown
 }
 
 export function apply(ctx: Context, options: Config = {}): void {
-  const config = { enabled: true, rsrsPath: 'rsrs', recallLimit: 5, recallThreshold: 0,
+  const config = { enabled: true, recallLimit: 5, recallThreshold: 0,
     budgetChars: 1500, minPromptChars: 2, storeNudgeEvery: 1, goalRecall: 'first' as GoalRecall,
     goalRecallEvery: 1, goalNudgeEvery: 0, rulesLocale: 'en' as RulesLocale, timeoutMs: 20000,
     obstacleRecall: true, obstacleWindowSec: 300, obstacleRepeat: 2,
@@ -244,7 +255,6 @@ export function apply(ctx: Context, options: Config = {}): void {
   if (!Number.isFinite(config.recallThreshold) || config.recallThreshold < 0 || config.recallThreshold > 1) {
     throw new TypeError('respire: invalid recallThreshold')
   }
-  if (!config.rsrsPath.trim()) throw new TypeError('respire: rsrsPath must not be empty')
   if (typeof config.obstacleRecall !== 'boolean' || typeof config.obstacleHoldWrites !== 'boolean') {
     throw new TypeError('respire: invalid obstacleRecall/obstacleHoldWrites')
   }
@@ -264,69 +274,65 @@ export function apply(ctx: Context, options: Config = {}): void {
 
   const toolHost = ctx as unknown as ToolsContext
   if (typeof toolHost.tools?.guard !== 'function') throw new Error('respire: this Harness version must support tools.guard()')
-  const commandOf = (exec: MemoryExecution) => ['bash', 'pwsh', 'terminal_send'].includes(exec.name)
-    ? record(exec.arguments)?.[exec.name === 'terminal_send' ? 'text' : 'command'] : undefined
-  const shellOf = (exec: MemoryExecution) => exec.name === 'bash' ? 'bash' : exec.name === 'pwsh' ? 'powershell' : 'unknown'
-  const checks = new WeakMap<MemoryExecution, { command: unknown, reason?: string }>()
-  const unverified = 'Respire blocked this tool call before execution: parent validation did not complete. Keep placement pending; for important updates, attach the target first if it has no valid parent. DO NOT guess, force, downgrade, or automatically retry an earlier unknown write.'
+  const commandOf = (exec: MemoryExecution) => {
+    const args = record(exec.arguments)
+    return exec.name === 'terminal_send' ? args?.text : args?.command ?? args?.cmd
+  }
+  const runtime = new MemoryRuntime({ url: config.runtimeUrl, token: config.runtimeToken,
+    mainDataDir: config.runtimeDataDir,
+    timeouts: { health: Math.min(config.timeoutMs, 3000), recall: config.timeoutMs, write: config.timeoutMs } })
+  const holdReason = (exec: MemoryExecution): string | undefined => {
+    if (!config.obstacleHoldWrites || !exec.agent) return
+    const obstacle = stateOf(exec.agent).obstacle
+    if (obstacle?.holdSince === undefined) return
+    if (Date.now() - obstacle.holdSince >= config.obstacleHoldTtlSec * 1000) {
+      obstacle.holdSince = undefined
+      obstacle.consecutive = 0
+      return
+    }
+    return '【respire 拦截】连续失败已达阈值，写操作暂缓：先用前台 respire_memory recall 查询（2–3 组词）。show 不算解除；obstacleHoldWrites 关闭或 TTL 到期后放行。'
+  }
   toolHost.tools.guard(exec => {
     if (memoryToolWrite(exec.name)) return MCP_WRITE_DENIAL
-    if (!memoryWrite(commandOf(exec), config.rsrsPath, shellOf(exec))) return
-    const check = checks.get(exec)
-    return check && check.command === commandOf(exec) ? check.reason : unverified
+    if (shellTool(exec.name) && memoryWrite(commandOf(exec), config.runtimeUrl)) return SHELL_WRITE_DENIAL
+    if (exec.name === 'respire_memory' && WRITE_OPERATIONS.has(String(record(exec.arguments)?.operation))) return holdReason(exec)
   })
-  toolHost.on('tools/pre-execute', async (exec, next) => {
-    const decision = await next()
-    if (decision.kind !== 'allow') return decision
-    if (memoryToolWrite(exec.name)) return { kind: 'deny', reason: MCP_WRITE_DENIAL }
-    const command = commandOf(exec)
-    // A recall observation clears the L3 hold (read/show deliberately does not:
-    // the whole point is forcing an actual recall before the next write).
-    if (typeof command === 'string' && /\brecall\b/.test(command)
-      && /(?:^|[\s/\\'"=])(?:rsrs|respire)(?:\.exe|\.cmd)?(?:\s|$)/i.test(command)) {
-      const obstacle = exec.agent ? stateOf(exec.agent).obstacle : undefined
-      if (obstacle) { obstacle.consecutive = 0; obstacle.holdSince = undefined }
-    }
-    const write = memoryWrite(command, config.rsrsPath, shellOf(exec))
-    if (!write) return decision
-    let reason = write.reason
-    // L3 (obstacleHoldWrites, default off): after consecutive failures reach the
-    // threshold, hold rsrs writes until one recall; TTL expiry releases lazily here.
-    if (!reason && config.obstacleHoldWrites && exec.agent) {
-      const obstacle = stateOf(exec.agent).obstacle
-      if (obstacle?.holdSince !== undefined) {
-        if (Date.now() - obstacle.holdSince >= config.obstacleHoldTtlSec * 1000) {
-          obstacle.holdSince = undefined
-          obstacle.consecutive = 0
-        } else {
-          reason = '【respire 拦截】连续失败已达阈值，写操作暂缓：先执行 rsrs recall "<组件+症状>" --titles --json（2–3 组词）确认无既有记忆，再重试写入。read/show 不算解除；obstacleHoldWrites 关闭或 TTL 到期后自动放行。'
-        }
-      }
-    }
-    if (!reason && (write.parent || write.target)) {
-      const signal = AbortSignal.any([exec.signal, lifetime.signal, AbortSignal.timeout(Math.min(config.timeoutMs, 5000))])
+  ctx.effect(() => toolHost.tools.register({
+    name: 'respire_memory',
+    description: 'Foreground Respire Runtime tool. Read prompt and agent-config before writing; recall candidates and show full bodies. For important records, choose and read a full parent_id. Use operation IDs and receipt after an uncertain write; never replay automatically. No shell or separate MCP server is needed.',
+    parameters: { type: 'object', properties: {
+      operation: { type: 'string', enum: OPERATIONS },
+      payload: { type: 'object', additionalProperties: true, description: 'Runtime JSON: recall {query, top_k}; show {id}; remember {content, title, importance, parent_id, operation_id}; update/retitle {id, ...fields}; receipt {id: operation_id}; policy/status/tree/taxonomy {}.' },
+    }, required: ['operation', 'payload'], additionalProperties: false },
+    output: { schema: {}, render(args, value) {
+      const operation = record(args)?.operation
+      const summary = typeof operation === 'string' && WRITE_OPERATIONS.has(operation)
+        ? storeText(value, String(record(record(args)?.payload)?.title ?? '')).text + '\n' : ''
+      return [{ type: 'text', text: summary + JSON.stringify(value) }]
+    } },
+    async execute(args, exec) {
+      const input = record(args)
+      const signal = AbortSignal.any([exec.signal, lifetime.signal])
+      signal.throwIfAborted()
       try {
-        if (!exec.agent) throw new Error('agent unavailable')
-        signal.throwIfAborted()
-        const cwd = await ctx.workingDirectory.ensure(exec.agent, signal)
-        const read = (id: string) => runRsrs(ctx.subprocess, config.rsrsPath,
-          ['--client-only', 'show', id, '--json'], cwd, signal, Math.min(config.timeoutMs, 5000))
-        let parent = write.parent
-        if (write.target) {
-          const target = await read(write.target)
-          if (!parentExists(target, write.target)) reason = unverified
-          else {
-            parent = currentParent(target, write.target)
-            if (!parent) reason = 'Respire blocked this tool call before execution: attach this record under a real parent before requesting important. Keep it pending; DO NOT automatically retry any earlier unknown write.'
-          }
+        const value = await runtime.call(String(input?.operation), input?.payload as Json, signal)
+        if (input?.operation === 'recall' && exec.agent) {
+          const obstacle = stateOf(exec.agent).obstacle
+          if (obstacle) { obstacle.consecutive = 0; obstacle.holdSince = undefined }
         }
-        if (!reason && parent && !parentExists(await read(parent), parent)) reason = unverified
-        signal.throwIfAborted()
-      } catch { reason = unverified }
-    }
-    checks.set(exec, { command, reason })
-    return reason ? { kind: 'deny', reason } : decision
-  })
+        return value
+      } catch (error) {
+        const code = error instanceof RuntimeError ? error.code : signal.aborted ? 'cancelled' : 'failed'
+        const status = error instanceof RuntimeError ? error.status : undefined
+        const uncertain = ['timeout', 'transport_error', 'invalid_json', 'cancelled'].includes(code)
+          || code === 'http_error' && (status == null || status >= 500 || status === 408 || status === 429)
+        if (!uncertain) throw error
+        const warning = WRITE_OPERATIONS.has(String(input?.operation))
+          ? ' For any submitted write, the outcome may be unknown; verify read-only before any explicit retry.' : ''
+        throw Object.assign(new RuntimeError(code, `Respire Runtime: ${code}.${warning}`, status), { cause: error })
+      }
+    },
+  }))
 
   // Obstacle-recall hard mechanism (L1/L2): observe final outcomes here. Denied
   // calls reach this waterfall as well, so the plugin's own guard denials count —
@@ -373,7 +379,7 @@ export function apply(ctx: Context, options: Config = {}): void {
     if (!triggers.length) return decision
     if (state.turn?.turn !== turn) {
       if (triggers.some(message => message.source.kind === 'user')) state.rounds++
-      state.turn = { turn, processed: new Set(), hadUser: false, hadGoal: false, goalRound: 0, goalNudged: false, stored: false, reminded: false }
+      state.turn = { turn, processed: new Set(), hadUser: false, hadGoal: false, goalRound: 0, goalNudged: false, reminded: false }
     }
     const current = state.turn
     const additions: UserMessage[] = []
@@ -383,41 +389,35 @@ export function apply(ctx: Context, options: Config = {}): void {
       state.obstacle.pending = undefined
     }
     const combined = AbortSignal.any([signal, lifetime.signal])
-    const call = async (args: string[]) => {
-      const cwd = await ctx.workingDirectory.ensure(agent, combined)
-      return runRsrs(ctx.subprocess, config.rsrsPath, ['--client-only', ...args, '--json'], cwd, combined, config.timeoutMs)
-    }
+    const call = (operation: string, payload: Json = {}) => runtime.call(operation, payload, combined)
 
     const ensureStatus = async (): Promise<void> => {
       if (state.checked) return
       state.checked = true
       try {
-        const status = await call(['status'])
-        state.ready = status.status === 'ok'
-        const summary = record(status.summary)
-        if (record(summary?.session)?.has_session === false) additions.push(contextMessage('【respire · status】Not signed in. Configure the account and sync per the rsrs status output.'))
-        if (typeof summary?.local_alive === 'number' && summary.local_alive < 10) additions.push(contextMessage('【respire · status】The store has few records; empty recall may be normal. Explicitly save confirmed project agreements; the semantic model is configured by rsrs as needed.'))
-        if (summary?.unlocked === false) additions.push(contextMessage('【respire · status】The store is locked. Ask the user to unlock it via the rsrs interactive flow; never collect passwords.'))
+        const status = record(await call('status'))
+        if (typeof status?.memory_count !== 'number') throw new Error('invalid status response')
+        state.ready = true
+        if (status.memory_count < 10) additions.push(contextMessage('【respire · status】The store has few records; empty recall may be normal. Explicitly save confirmed project agreements; configure semantic models in the Runtime host.'))
       } catch (error) {
         if (combined.aborted) return
-        ctx.logger.warn(`respire: status ${error instanceof RsrsError ? error.code : 'failed'}`)
-        additions.push(contextMessage('【respire · status】Engine or runtime unavailable. Verify rsrs --version and rsrs --client-only status; if the engine is missing, install rsrs-cli. The current task continues.'))
+        ctx.logger.warn(`respire: status ${error instanceof RuntimeError ? error.code : 'failed'}`)
+        additions.push(contextMessage('【respire · status】Runtime unavailable. Check the configured Runtime URL, authorization, host account and library unlock state. The current task continues.'))
       }
     }
 
     const recall = async (query: string): Promise<{ text: string, summary: string } | undefined> => {
       try {
-        const doc = await call(['recall', query, '--limit', String(config.recallLimit), '--titles'])
+        const doc = await call('recall', { query, top_k: config.recallLimit })
         const { text, count } = recallText(doc, config.recallLimit, config.recallThreshold,
           config.budgetChars - `Memory: ${config.recallLimit} found\n`.length)
         state.ready = true
         if (state.obstacle) { state.obstacle.consecutive = 0; state.obstacle.holdSince = undefined }
-        const summary = doc.status === 'skip' && record(doc.summary)?.count !== 0
-          ? 'Memory: skipped' : count ? `Memory: ${count} found` : 'Memory: no match'
+        const summary = count ? `Memory: ${count} found` : 'Memory: no match'
         return { text, summary }
       } catch (error) {
         if (combined.aborted) return
-        const code = error instanceof RsrsError ? error.code : 'invalid-output'
+        const code = error instanceof RuntimeError ? error.code : 'invalid-output'
         ctx.logger.warn(`respire: recall ${code}`)
         return { text: `【respire · recall unavailable】${code}. No memory was obtained; continue with the current materials.`, summary: 'Memory: unavailable' }
       }
@@ -464,7 +464,7 @@ export function apply(ctx: Context, options: Config = {}): void {
           continue
         }
         state.ready = true
-        additions.push(contextMessage('【respire · store pending】Nothing was written; the hook made no write request. You MUST resolve this storage request in this turn with the rsrs CLI, subject to engine mode and permission rules. Save ONLY the stated fact; DO NOT execute the engineering task it describes. Before any write, you MUST read prompt and agent-config, recall same-subject candidates, and show their full bodies. Prefer update, then an authorized merge, then attach, then a new record. A new important record is permitted ONLY AFTER inspecting taxonomy --list or tree and reading a suitable parent with show; pass its full ID with --parent. If no justified parent exists, you MUST remain pending; DO NOT guess a parent, force a root write, or downgrade to trivial. Preserve the user’s meaning. After every actual write, you MUST read it back with show. If an actual write outcome is unknown, DO NOT retry automatically or claim success; first verify the store read-only. Verification does not authorize an automatic retry. If already stored, you MUST show and verify the existing record instead of writing again.', 'Save: needs review'))
+        additions.push(contextMessage(`【respire · store pending】${STORE_GUIDANCE}`, 'Save: needs review'))
         continue
       }
       if (prompt.length < config.minPromptChars) {
@@ -490,7 +490,7 @@ export function apply(ctx: Context, options: Config = {}): void {
       agent.steer(contextMessage('【respire · goal wrap-up check】This goal round may have produced new facts, decisions, agreements, or lessons. Check same-subject candidates, read them, then update or store with a chosen parent; use a fact-sentence title. If already stored or nothing needs storing, end directly and do not repeat the answer.'))
       return
     }
-    if (!current.hadUser || current.stored || current.reminded || config.storeNudgeEvery === 0
+    if (!current.hadUser || current.reminded || config.storeNudgeEvery === 0
       || state.rounds % config.storeNudgeEvery !== 0) return
     current.reminded = true
     agent.steer(contextMessage('【respire · wrap-up check, this round only】If this turn produced new facts, decisions, agreements, or lessons, check same-subject candidates, read them, then update or store with a chosen parent; use a fact-sentence title. If already stored or nothing needs storing, end directly and do not repeat the answer.'))

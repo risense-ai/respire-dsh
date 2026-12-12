@@ -1,0 +1,9 @@
+import { RuntimeClient } from '../vendor/respire-runtime-client.mjs';
+import type { Json, Options } from '../vendor/respire-runtime-client.mjs';
+export declare const OPERATIONS: readonly ["status", "recall", "show", "remember", "update", "retitle", "prompt", "agent-config", "taxonomy", "tree", "candidates", "receipt"];
+export declare const WRITE_OPERATIONS: Set<string>;
+export declare class MemoryRuntime {
+    readonly client: RuntimeClient;
+    constructor(options: Options);
+    call(operation: string, payload: Json, signal: AbortSignal): Promise<Json>;
+}
