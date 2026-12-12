@@ -33,7 +33,7 @@ export const RULES_ZH = `【respire 记忆层】
 
 
 export function memoryToolWrite(name: unknown): boolean {
-  return typeof name === 'string' && /(?:^|__)memory_(?:remember|update|attach|extract|forget|restore)$/.test(name)
+  return typeof name === 'string' && /(?:^|__)memory_(?:remember|update|retitle|attach|extract|forget|restore)$/.test(name)
 }
 
 export const MCP_WRITE_DENIAL = "Respire blocked this tool call before execution: this memory tool's target library cannot be verified. Use the foreground respire_memory tool bound to this Runtime profile. Keep placement pending; DO NOT automatically retry any earlier unknown write."
@@ -51,13 +51,13 @@ export function memoryWrite(command: unknown, runtimeUrl?: string): boolean {
   const inspection = command.replace(/'[^']*'|"(?:\\.|[^"\\$`])*"/g, '')
   const inspector = /^\s*(rg|grep|cat|git|head|tail|ls|find|jq|sed|awk)\b/i.exec(inspection)?.[1]?.toLowerCase()
   const executes = /(?:^|\s)(?:--(?:pre|hostname-bin)(?:=|\s)|-(?:exec(?:dir)?|ok(?:dir)?|delete|fprint(?:0|f)?|fls)\b)/i.test(inspection)
-    || inspector === 'git' && (!/^\s*git\s+(?:grep|diff|show|log|status|blame|ls-files|ls-tree)\b/i.test(inspection) || /--(?:ext-diff|textconv|paginate|open-files-in-pager)\b|(?:^|\s)-O/i.test(inspection))
+    || inspector === 'git' && (!/^\s*git\s+(?:grep|diff|show|log|status|blame|ls-files|ls-tree)\b/i.test(inspection) || /--(?:ext-diff|textconv|paginate|open-files-in-pager)\b/i.test(inspection) || /(?:^|\s)-[a-zA-Z]*O/.test(inspection))
     || inspector === 'sed' && /(?:^|\s)(?:-[a-z]*[if]\b|--file(?:=|\s))|(?:^|[^a-z])[ew]\b|s([^\w\s]).*?\1.*?\1[gpIM\d]*[ew]/i.test(command)
     || inspector === 'awk' && /(?:^|\s)(?:-f\b|--file(?:=|\s))|\bsystem\s*\(|[|>]/.test(command)
   if (inspector && !/['";&|`$<>()\r\n]/.test(inspection) && !executes) return false
 
-  if (/\brsrs(?:\.exe|\.cmd)?\b/i.test(command)
-    && /\b(?:remember|update|retitle|attach|extract|forget|restore)\b/i.test(command)) return true
+  if (/(?:^|[;&|(\n])\s*(?:(?:&|env|sudo|command|exec)\s+)*(?:"[^"\r\n]*[/\\]rsrs(?:\.exe|\.cmd)?"|'[^'\r\n]*[/\\]rsrs(?:\.exe|\.cmd)?'|(?:[^\s;&|()"']*[/\\])?rsrs(?:\.exe|\.cmd)?)(?=$|[\s;&|()])/i.test(command)
+    && /\b(?:remember|update|retitle|attach|extract|forget|restore)\b/i.test(inspection)) return true
 
   // Join adjacent Python method literals before removing their quotes.
   const text = command.replace(/((?:\b(?:[\w.]+\.)?request\s*\(|\bmethod\s*=)(?:\s|#[^\r\n]*[\r\n])*)((?:(['"])[a-z]*\3(?:\s|#[^\r\n]*[\r\n])*)+)/gi,
@@ -84,7 +84,10 @@ export function memoryWrite(command: unknown, runtimeUrl?: string): boolean {
     target = target.replace(/https?:\/\/[^\s/]+\/v1\/memories\/(?:recall|candidates|resolve|receipts\/[^\s/?,;|&(){}]+)(?:\?[^\s;|&(){}]*)?(?=$|[\s,;|&(){}])/gi, '')
   }
   const memoryPath = /\/memories\b/i.test(target) || /\bv1\b/i.test(target) && /\bmemories\b/i.test(target)
-  if (memoryPath || /\b15169\b/.test(target)) return true
+  const dynamicUrl = httpClient.test(command) && writeOption
+    && /(?:\$\{?[A-Za-z_]|\$\(|`)/.test(command)
+    && !/https?:\/\/(?!localhost\b|127\.0\.0\.1\b|\[::1\])/i.test(target)
+  if (memoryPath || /\b15169\b/.test(target) || dynamicUrl) return true
   if (!runtimeUrl) return false
   const url = new URL(runtimeUrl)
   const host = url.host.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')

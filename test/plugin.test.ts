@@ -81,7 +81,7 @@ test('registers stable rules, appends current-step recall, preserves downstream 
   assert.deepEqual(h.calls[1], { method: 'POST', path: '/v1/memories/recall', payload: { query: 'Respire 原生插件', top_k: 5 } })
   assert.match(rules, /Memory is reference material/)
   assert.doesNotMatch(rules, /\brsrs\b|cli\.exec|\/api\/rpc/)
-  for (const operation of ['remember', 'update', 'attach', 'extract', 'forget', 'restore']) {
+  for (const operation of ['remember', 'update', 'retitle', 'attach', 'extract', 'forget', 'restore']) {
     for (const name of [`memory_${operation}`, `mcp__renamed__memory_${operation}`]) {
       const denied = await h.tool(name, { content: 'fact', importance: 'trivial', parent_id: hit.id }, true)
       assert.equal(denied.kind, 'deny')
@@ -112,6 +112,9 @@ test('registers stable rules, appends current-step recall, preserves downstream 
       'curl -XPOST "http://[::1]:15169/${path}"',
       'curl -XPOST https://host:15169/$path',
       'Invoke-RestMethod -Method Post -Uri http://host:8080/v1\\memories',
+      'curl -XPOST "$U" -d "{}"',
+      'Invoke-RestMethod -Method Post -Uri $u -Body "{}"',
+      'curl -XPOST "http://127.0.0.1:$PORT/opaque" -d "{}"',
     ]) assert.equal((await h.tool(name, command, true)).kind, 'deny', command)
   }
   assert.equal(h.dispatched.length, 0, 'final guard survives a later allow decision')
@@ -119,7 +122,16 @@ test('registers stable rules, appends current-step recall, preserves downstream 
   for (const name of ['memory_recall', 'mcp__other__memory_show', 'memory_remember_extra']) {
     assert.equal((await h.tool(name, { query: 'remember' })).kind, 'allow')
   }
-  for (const command of ['echo ordinary', 'curl https://example.com/users', 'curl -XPOST http://host:8080/users', 'curl http://host/v10/users', 'curl http://host:151690/users']) {
+  for (const command of [
+    'echo ordinary',
+    'curl https://example.com/users',
+    'curl -XPOST http://host:8080/users',
+    'curl http://host/v10/users',
+    'curl http://host:151690/users',
+    'git commit -m "update rsrs notes"',
+    "git commit -m 'document rsrs remember flow'",
+    'curl -XPOST https://api.example.com/v1/models -H "Authorization: Bearer $TOKEN"',
+  ]) {
     assert.equal((await h.tool('bash', command)).kind, 'allow', command)
   }
   const off = harness({ enabled: false })
@@ -237,6 +249,7 @@ test('shell guard keeps checking inspector commands that execute code', async ()
     'git -c alias.send="!curl -XPOST http://127.0.0.1:15169/v1/memories" send',
     "git grep --open-files-in-pager='curl -XPOST http://127.0.0.1:15169/v1/memories' text",
     "git grep -O'curl -XPOST http://127.0.0.1:15169/v1/memories' text",
+    "git grep -nO'curl -XPOST http://127.0.0.1:15169/v1/memories' text",
     "git grep -O 'curl -XPOST http://127.0.0.1:15169/v1/memories' text",
     ...['sed', 'awk'].flatMap(inspector => ['-f program', '--file=program', '--file program'].map(flag =>
       `${inspector} ${flag} 'curl -XPOST http://127.0.0.1:15169/v1/memories'`)),
