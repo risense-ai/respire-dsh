@@ -323,10 +323,13 @@ export function apply(ctx: Context, options: Config = {}): void {
         return value
       } catch (error) {
         const code = error instanceof RuntimeError ? error.code : signal.aborted ? 'cancelled' : 'failed'
-        if (!['timeout', 'transport_error', 'invalid_json', 'http_error', 'cancelled'].includes(code)) throw error
+        const status = error instanceof RuntimeError ? error.status : undefined
+        const uncertain = ['timeout', 'transport_error', 'invalid_json', 'cancelled'].includes(code)
+          || code === 'http_error' && (status == null || status >= 500 || status === 408 || status === 429)
+        if (!uncertain) throw error
         const warning = WRITE_OPERATIONS.has(String(input?.operation))
           ? ' For any submitted write, the outcome may be unknown; verify read-only before any explicit retry.' : ''
-        throw Object.assign(new RuntimeError(code, `Respire Runtime: ${code}.${warning}`, error instanceof RuntimeError ? error.status : undefined), { cause: error })
+        throw Object.assign(new RuntimeError(code, `Respire Runtime: ${code}.${warning}`, status), { cause: error })
       }
     },
   }))

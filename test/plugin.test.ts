@@ -115,6 +115,8 @@ test('registers stable rules, appends current-step recall, preserves downstream 
       'curl -XPOST "$U" -d "{}"',
       'Invoke-RestMethod -Method Post -Uri $u -Body "{}"',
       'curl -XPOST "http://127.0.0.1:$PORT/opaque" -d "{}"',
+      'A=127.0.0.1; B=18443; X=; curl -XPOST "http://$A:$B/v1/mem${X}ories" -d @-',
+      'php -r \'file_get_contents("http://127.0.0.1:15169/v1/memories", false, stream_context_create(["http"=>["method"=>"POST","content"=>"x"]]));\'',
     ]) assert.equal((await h.tool(name, command, true)).kind, 'deny', command)
   }
   assert.equal(h.dispatched.length, 0, 'final guard survives a later allow decision')
@@ -464,6 +466,13 @@ test('foreground Runtime tool warns only for uncertain write errors and preserve
       })
     }
   }
+  const rejection = new RuntimeError('http_error', 'bad parent', 422)
+  call.mock.mockImplementation(async () => { throw rejection })
+  await assert.rejects(h.tool('respire_memory', { operation: 'remember', payload: {} }), error => {
+    assert.equal(error, rejection)
+    assert.doesNotMatch(error.message, /outcome may be unknown/)
+    return true
+  })
   const original = new TypeError('invalid payload')
   call.mock.mockImplementation(async () => { throw original })
   await assert.rejects(h.tool('respire_memory', { operation: 'remember', payload: {} }), error => error === original)
