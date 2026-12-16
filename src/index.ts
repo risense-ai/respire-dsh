@@ -103,6 +103,8 @@ interface AgentState {
   ready: boolean
   rounds: number
   goalKey?: string
+  statusFailedTurn?: unknown
+  hasStatusFailedTurn?: boolean
   turn?: TurnState
   obstacle?: ObstacleState
 }
@@ -393,13 +395,20 @@ export function apply(ctx: Context, options: Config = {}): void {
 
     const ensureStatus = async (): Promise<void> => {
       if (state.checked) return
+      // A single failed status check used to stick for the whole agent lifetime; retry on the next turn (user or goal).
+      if (state.hasStatusFailedTurn && state.statusFailedTurn === turn) return
       state.checked = true
       try {
         const status = record(await call('status'))
         if (typeof status?.memory_count !== 'number') throw new Error('invalid status response')
         state.ready = true
+        state.hasStatusFailedTurn = false
+        state.statusFailedTurn = undefined
         if (status.memory_count < 10) additions.push(contextMessage('【respire · status】The store has few records; empty recall may be normal. Explicitly save confirmed project agreements; configure semantic models in the Runtime host.'))
       } catch (error) {
+        state.checked = false
+        state.hasStatusFailedTurn = true
+        state.statusFailedTurn = turn
         if (combined.aborted) return
         ctx.logger.warn(`respire: status ${error instanceof RuntimeError ? error.code : 'failed'}`)
         additions.push(contextMessage('【respire · status】Runtime unavailable. Check the configured Runtime URL, authorization, host account and library unlock state. The current task continues.'))

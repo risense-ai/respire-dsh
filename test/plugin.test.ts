@@ -4,7 +4,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { apply, Config } from '../lib/index.js'
-import { containsSecret, recallText, storeText } from '../lib/memory.js'
+import { containsSecret, recallText, RULES, RULES_ZH, storeText } from '../lib/memory.js'
 import { MemoryRuntime } from '../lib/runtime.js'
 import { RuntimeError } from '../vendor/respire-runtime-client.mjs'
 
@@ -50,7 +50,7 @@ function harness(options = {}, answer = () => ({ hits: [{ memory: hit, score: hi
   apply(ctx, { runtimeUrl: url, runtimeToken: 'fixture-profile', ...options })
   const signal = new AbortController().signal
   return {
-    ctx, calls, notices, agent, dispatched,
+    ctx, url, calls, notices, agent, dispatched,
     tool: async (name, command, override = false) => {
       const exec = { name, arguments: command && typeof command === 'object' ? command : { [name === 'terminal_send' ? 'text' : 'command']: command }, agent, signal }
       let decision = await ctx.waterfall('tools/pre-execute', exec, async () => ({ kind: 'allow' }))
@@ -861,5 +861,63 @@ test('obstacle recall: L3 hold expires after its TTL without a recall', async ()
   } finally {
     Date.now = realNow
   }
+  await h.ctx.fiber.dispose()
+})
+
+test('rules use English CAR markers and obstacle-recall clause without CLI commands', () => {
+  for (const text of [RULES, RULES_ZH]) {
+    assert.match(text, /【Cause】/)
+    assert.match(text, /【Action】/)
+    assert.match(text, /【Result】/)
+    assert.match(text, /【Trigger】/)
+    assert.doesNotMatch(text, /【前因】|【行为】|【后果】/)
+    assert.match(text, /respire_memory/)
+    assert.doesNotMatch(text, /\brsrs\b/)
+  }
+  assert.match(RULES, /On any error, anomaly, or stuck state, recall before editing/)
+  assert.match(RULES_ZH, /报错、异常或卡壳时，动手改代码或配置之前必须先 recall/)
+})
+
+test('transient status failure retries on the next turn', async () => {
+  let failStatus = true
+  const h = harness()
+  responses.set(h.url, call => {
+    h.calls.push(call)
+    if (call.path === '/v1/status/light') {
+      if (failStatus) return new Error('offline')
+      return { space_id: 'fixture', memory_count: 15, diary_count: 0, indexed_count: 15 }
+    }
+    return { hits: [] }
+  })
+  const first = await h.step([human('检查第一次状态')], 1)
+  assert.match(textOf(first), /Runtime unavailable/)
+  failStatus = false
+  await h.step([human('恢复后检查第二次状态')], 2)
+  assert.equal(h.calls.filter(c => c.path === '/v1/status/light').length, 2)
+  const third = await h.step([human('第三次检查')], 3)
+  assert.doesNotMatch(textOf(third), /Runtime unavailable/)
+  assert.equal(h.calls.filter(c => c.path === '/v1/status/light').length, 2)
+  await h.ctx.fiber.dispose()
+})
+
+test('transient status failure retries during goal-only turns', async () => {
+  let failStatus = true
+  const h = harness()
+  responses.set(h.url, call => {
+    h.calls.push(call)
+    if (call.path === '/v1/status/light') {
+      if (failStatus) return new Error('offline')
+      return { space_id: 'fixture', memory_count: 15, diary_count: 0, indexed_count: 15 }
+    }
+    return { hits: [] }
+  })
+  const first = await h.step([goal('目标一：检查状态', 1, 1, 'g1')], 1)
+  assert.match(textOf(first), /Runtime unavailable/)
+  failStatus = false
+  await h.step([goal('目标二：恢复后重试', 2, 2, 'g2')], 2)
+  assert.equal(h.calls.filter(c => c.path === '/v1/status/light').length, 2)
+  const third = await h.step([goal('目标三：不再重复检查', 3, 3, 'g3')], 3)
+  assert.doesNotMatch(textOf(third), /Runtime unavailable/)
+  assert.equal(h.calls.filter(c => c.path === '/v1/status/light').length, 2)
   await h.ctx.fiber.dispose()
 })
