@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.15
+
+- Consolidate obstacle-recall rules, English literal body markers (`【Cause】`, `【Action】`, `【Result】`, `【Trigger】`), and turn-based status retry onto M10 HTTP Runtime (#17).
+
 ## 0.1.13
 
 - Recall on automatic goal rounds. `goalRecall` accepts `off`, `first` (default) or `every`: `first` recalls once per `goalId:revision`, `every` recalls on round 1 and every `goalRecallEvery` rounds, and `off` keeps the previous human-only behavior.
