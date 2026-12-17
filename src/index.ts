@@ -165,7 +165,7 @@ function resolveMarkPayload(state: AgentState, payload: Record<string, unknown>)
     if (matchedRequestIds.size > 1) {
       throw new RuntimeError('invalid_arguments', 'Supply explicit request_id when marking memories from multiple recalls')
     }
-    if (matchedNullRequest && matchedRequestIds.size === 0) {
+    if (matchedNullRequest) {
       throw new RuntimeError('invalid_arguments', 'Cannot submit query-log-mark when originating recall request_id is null')
     }
     const resolvedReq = matchedRequestIds.size === 1 ? [...matchedRequestIds][0] : history.lastRequestId
