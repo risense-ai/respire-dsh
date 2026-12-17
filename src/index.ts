@@ -98,6 +98,17 @@ interface ObstacleState {
   holdSince?: number
 }
 
+interface RecallEntry {
+  fullId: string
+  requestId: string | null
+}
+
+interface RecallHistory {
+  lastRequestId: string | null
+  byShort: Map<string, RecallEntry>
+  byFull: Map<string, string | null>
+}
+
 interface AgentState {
   checked: boolean
   ready: boolean
@@ -107,7 +118,52 @@ interface AgentState {
   hasStatusFailedTurn?: boolean
   turn?: TurnState
   obstacle?: ObstacleState
-  lastRecall?: { requestId: string | null, ids: Record<string, string> }
+  recallHistory?: RecallHistory
+}
+
+function recordRecallHistory(state: AgentState, meta: { requestId: string | null, ids: Record<string, string> }): void {
+  const history = state.recallHistory ??= { lastRequestId: null, byShort: new Map(), byFull: new Map() }
+  history.lastRequestId = meta.requestId
+  for (const [shortId, fullId] of Object.entries(meta.ids)) {
+    history.byShort.set(shortId, { fullId, requestId: meta.requestId })
+    history.byFull.set(fullId, meta.requestId)
+    if (history.byShort.size > 200) {
+      const oldest = history.byShort.keys().next().value
+      if (oldest !== undefined) history.byShort.delete(oldest)
+    }
+    if (history.byFull.size > 200) {
+      const oldest = history.byFull.keys().next().value
+      if (oldest !== undefined) history.byFull.delete(oldest)
+    }
+  }
+}
+
+function resolveMarkPayload(state: AgentState, payload: Record<string, unknown>): Record<string, unknown> {
+  const history = state.recallHistory
+  if (!history) return payload
+  const next = { ...payload }
+  const matchedRequestIds = new Set<string>()
+  if (Array.isArray(next.ids)) {
+    next.ids = next.ids.map(item => {
+      if (typeof item !== 'string') return item
+      const entry = history.byShort.get(item)
+      if (entry) {
+        if (entry.requestId) matchedRequestIds.add(entry.requestId)
+        return entry.fullId
+      }
+      const req = history.byFull.get(item)
+      if (req) matchedRequestIds.add(req)
+      return item
+    })
+  }
+  if (next.request_id === undefined || next.request_id === 'last' || next.request_id === 'current') {
+    if (matchedRequestIds.size > 1) {
+      throw new RuntimeError('invalid_arguments', 'Supply explicit request_id when marking memories from multiple recalls')
+    }
+    const resolvedReq = matchedRequestIds.size === 1 ? [...matchedRequestIds][0] : history.lastRequestId
+    if (resolvedReq) next.request_id = resolvedReq
+  }
+  return next
 }
 
 function contextMessage(text: string, summary?: string): UserMessage {
@@ -323,24 +379,13 @@ export function apply(ctx: Context, options: Config = {}): void {
       try {
         let payload = input?.payload as Record<string, unknown> | undefined
         if (input?.operation === 'query-log-mark' && payload && exec.agent) {
-          const last = stateOf(exec.agent).lastRecall
-          if (last) {
-            const next = { ...payload }
-            if ((next.request_id === undefined || next.request_id === 'last' || next.request_id === 'current') && last.requestId) {
-              next.request_id = last.requestId
-            }
-            if (Array.isArray(next.ids)) {
-              next.ids = next.ids.map(item => typeof item === 'string' && last.ids[item] ? last.ids[item] : item)
-            }
-            payload = next
-          }
+          payload = resolveMarkPayload(stateOf(exec.agent), payload)
         }
         const value = await runtime.call(String(input?.operation), payload as Json, signal)
         if (input?.operation === 'recall' && exec.agent) {
           const state = stateOf(exec.agent)
           if (state.obstacle) { state.obstacle.consecutive = 0; state.obstacle.holdSince = undefined }
-          const meta = recallMeta(value, config.recallLimit, config.recallThreshold, config.budgetChars)
-          state.lastRecall = { requestId: meta.requestId, ids: meta.ids }
+          recordRecallHistory(state, recallMeta(value, config.recallLimit, config.recallThreshold, config.budgetChars))
         }
         return value
       } catch (error) {
@@ -444,10 +489,11 @@ export function apply(ctx: Context, options: Config = {}): void {
     const recall = async (query: string): Promise<{ text: string, summary: string } | undefined> => {
       try {
         const doc = await call('recall', { query, top_k: config.recallLimit })
-        const { text, count, requestId, ids } = recallMeta(doc, config.recallLimit, config.recallThreshold,
+        const meta = recallMeta(doc, config.recallLimit, config.recallThreshold,
           config.budgetChars - `Memory: ${config.recallLimit} found\n`.length)
+        const { text, count } = meta
         state.ready = true
-        state.lastRecall = { requestId, ids }
+        recordRecallHistory(state, meta)
         if (state.obstacle) { state.obstacle.consecutive = 0; state.obstacle.holdSince = undefined }
         const summary = count ? `Memory: ${count} found` : 'Memory: no match'
         return { text, summary }

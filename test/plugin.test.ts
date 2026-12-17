@@ -982,3 +982,27 @@ test('isWriteOperation classifies diary POST as a write while leaving diary GET 
   assert.equal(isWriteOperation('merge', { ids: [] }), true)
   assert.equal(isWriteOperation('chain', { id: hit.id }), false)
 })
+
+test('recallHistory retains originating request_id across multiple recalls', async () => {
+  const req1 = '11111111-1111-4111-8111-111111111111'
+  const req2 = '22222222-2222-4222-8222-222222222222'
+  const hit2 = { id: 'fedcba98-0000-4000-8000-000000000000', title: '第二条记忆' }
+  let step = 0
+  const h = harness({}, call => {
+    if (call.path === '/v1/memories/recall') {
+      step++
+      return step === 1
+        ? { request_id: req1, hits: [{ memory: hit, score: 0.9 }] }
+        : { request_id: req2, hits: [{ memory: hit2, score: 0.9 }] }
+    }
+    if (call.path === '/v1/query-log/mark') return { ok: true }
+    return { hits: [] }
+  })
+  await h.step([human('第一轮查询')])
+  await h.step([human('第二轮查询')], 2)
+  await h.tool('respire_memory', { operation: 'query-log-mark', payload: { request_id: 'last', ids: [hit.id.slice(0, 8)], good: true } })
+  const mark = h.calls.find(c => c.path === '/v1/query-log/mark')
+  assert.equal(mark.payload.request_id, req1)
+  assert.deepEqual(mark.payload.ids, [hit.id])
+  await h.ctx.fiber.dispose()
+})
