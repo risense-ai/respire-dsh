@@ -127,3 +127,44 @@ test('deadlines and cancellation never replay writes or report success', async t
   await assert.rejects(pending, /abort/i)
   assert.equal(fixture.calls.filter(call => call.body?.operation_id === 'cancel-once').length, 1)
 })
+
+test('M18 operations (merge, chain, diary, diary-search, diary-fragment, query-log-mark) validate and route', async t => {
+  const second = '55555555-5555-4555-8555-555555555555'
+  const reqId = '66666666-6666-4666-8666-666666666666'
+  const fixture = await runtimeFixture(t, call => {
+    if (call.path.startsWith(`/v1/memories/${id}/chain`)) return { body: { root: id, nodes: [] } }
+    if (call.path === '/v1/memories/merge') return { status: 201, body: { id, content: 'merged', parent_id: parent } }
+    if (call.path.startsWith('/v1/diary/search')) return { body: { fragments: [] } }
+    if (call.path.startsWith('/v1/diary/fragment')) return { body: { fragment: { id: 'f1' } } }
+    if (call.path.startsWith('/v1/diary')) return { body: { date: '2026-12-18', entries: [] } }
+    if (call.path === '/v1/query-log/mark') return { body: { ok: true } }
+    return { body: { id: call.path.endsWith(parent) ? parent : id, content: '事实', parent_id: parent, importance: 'important' } }
+  })
+  const runtime = new MemoryRuntime({ url: fixture.url, token: 'fixture-profile' })
+  await runtime.call('chain', { id, depth: 3 }, signal())
+  await runtime.call('diary', { date: '2026-12-18' }, signal())
+  await runtime.call('diary', { date: '2026-12-18', content: 'log' }, signal())
+  await runtime.call('diary-search', { query: 'test', limit: 3 }, signal())
+  await runtime.call('diary-fragment', { source_id: 's1', fragment_id: 'f1', neighbors: 1 }, signal())
+  await runtime.call('query-log-mark', { request_id: reqId, ids: [id], good: true }, signal())
+  await runtime.call('merge', { ids: [id, second], content: 'merged', importance: 'important', parent_id: parent }, signal())
+  assert.ok(fixture.calls.some(call => call.method === 'GET' && call.path === `/v1/memories/${id}/chain?depth=3`))
+  assert.ok(fixture.calls.some(call => call.method === 'GET' && call.path === '/v1/diary?date=2026-12-18'))
+  assert.ok(fixture.calls.some(call => call.method === 'POST' && call.path === '/v1/diary' && call.body?.content === 'log'))
+  assert.ok(fixture.calls.some(call => call.method === 'GET' && call.path === '/v1/diary/search?query=test&limit=3'))
+  assert.ok(fixture.calls.some(call => call.method === 'GET' && call.path === '/v1/diary/fragment?source_id=s1&fragment_id=f1&neighbors=1'))
+  const mark = fixture.calls.find(call => call.method === 'POST' && call.path === '/v1/query-log/mark')
+  assert.equal(mark.body.request_id, reqId)
+  assert.equal(mark.body.good, true)
+  assert.equal(mark.body.source, 'model')
+  assert.deepEqual(mark.body.ids, [id])
+  const mergeCall = fixture.calls.find(call => call.method === 'POST' && call.path === '/v1/memories/merge')
+  assert.deepEqual(mergeCall.body.ids, [id, second])
+  assert.equal(mergeCall.body.content, 'merged')
+  assert.equal(mergeCall.body.importance, 'important')
+  assert.equal(mergeCall.body.parent_id, parent)
+  await assert.rejects(runtime.call('merge', { ids: [id], content: 'x' }, signal()), error => error.code === 'invalid_id')
+  await assert.rejects(runtime.call('merge', { ids: [id, second], content: 'x', importance: 'important' }, signal()), error => error.code === 'parent_required')
+  await assert.rejects(runtime.call('query-log-mark', { request_id: 'bad', ids: [id], good: true }, signal()), error => error.code === 'invalid_arguments')
+  await assert.rejects(runtime.call('query-log-mark', { request_id: reqId, ids: ['abcdef01'], good: true }, signal()), error => error.code === 'invalid_id')
+})

@@ -2,9 +2,17 @@ import { RuntimeClient, RuntimeError } from '../vendor/respire-runtime-client.mj
 import type { Json, Options } from '../vendor/respire-runtime-client.mjs'
 import { record, RECORD_ID } from './memory.js'
 
-export const OPERATIONS = ['status', 'recall', 'show', 'remember', 'update', 'retitle',
+export const OPERATIONS = ['status', 'recall', 'show', 'remember', 'update', 'retitle', 'merge', 'chain',
+  'diary', 'diary-search', 'diary-fragment', 'query-log-mark',
   'prompt', 'agent-config', 'taxonomy', 'tree', 'candidates', 'receipt'] as const
-export const WRITE_OPERATIONS = new Set(['remember', 'update', 'retitle'])
+export const WRITE_OPERATIONS = new Set(['remember', 'update', 'retitle', 'merge'])
+
+export function isWriteOperation(operation: unknown, payload: unknown): boolean {
+  if (typeof operation !== 'string') return false
+  if (WRITE_OPERATIONS.has(operation)) return true
+  const args = record(payload)
+  return operation === 'diary' && Boolean(args && 'content' in args)
+}
 
 export class MemoryRuntime {
   readonly client: RuntimeClient
@@ -40,9 +48,74 @@ export class MemoryRuntime {
       }
       return entry
     }
+    const queryString = (entries: [string, unknown][]): string => {
+      const params = new URLSearchParams()
+      for (const [key, value] of entries) {
+        if (value !== undefined && value !== null && value !== '') params.set(key, String(value))
+      }
+      const qs = params.toString()
+      return qs ? `?${qs}` : ''
+    }
     let result: Json
     if (operation === 'show') {
       result = await show(identifier()) as { [key: string]: Json }
+    } else if (operation === 'chain') {
+      const prefix = identifier()
+      const resolved = RECORD_ID.test(prefix) ? prefix : record(await this.client.resolve(prefix))?.id
+      if (typeof resolved !== 'string' || !RECORD_ID.test(resolved)) {
+        throw new RuntimeError('invalid_response', 'Runtime did not resolve a memory ID')
+      }
+      const qs = queryString([['depth', body.depth], ['space_id', body.space_id]])
+      result = await this.client.request('GET', `/v1/memories/${encodeURIComponent(resolved)}/chain${qs}`)
+    } else if (operation === 'diary') {
+      if ('content' in body) {
+        result = await this.client.request('POST', '/v1/diary', body)
+      } else {
+        const qs = queryString([['date', body.date], ['space_id', body.space_id]])
+        result = await this.client.request('GET', `/v1/diary${qs}`)
+      }
+    } else if (operation === 'diary-search') {
+      if (typeof body.query !== 'string' || !body.query.trim()) {
+        throw new RuntimeError('invalid_arguments', 'Supply a non-empty query for diary-search')
+      }
+      const qs = queryString([['query', body.query], ['limit', body.limit], ['max_chars', body.max_chars], ['mode', body.mode], ['space_id', body.space_id]])
+      result = await this.client.request('GET', `/v1/diary/search${qs}`)
+    } else if (operation === 'diary-fragment') {
+      if (typeof body.source_id !== 'string' || !body.source_id.trim() || typeof body.fragment_id !== 'string' || !body.fragment_id.trim()) {
+        throw new RuntimeError('invalid_arguments', 'Supply source_id and fragment_id for diary-fragment')
+      }
+      const qs = queryString([['source_id', body.source_id], ['fragment_id', body.fragment_id], ['neighbors', body.neighbors], ['max_chars', body.max_chars], ['space_id', body.space_id]])
+      result = await this.client.request('GET', `/v1/diary/fragment${qs}`)
+    } else if (operation === 'query-log-mark') {
+      if (typeof body.request_id !== 'string' || !RECORD_ID.test(body.request_id)) {
+        throw new RuntimeError('invalid_arguments', 'Supply a valid UUID request_id for query-log-mark')
+      }
+      if (!Array.isArray(body.ids) || body.ids.length === 0 || !body.ids.every(entry => typeof entry === 'string' && RECORD_ID.test(entry))) {
+        throw new RuntimeError('invalid_id', 'Supply full memory UUIDs in ids for query-log-mark')
+      }
+      if (typeof body.good !== 'boolean') {
+        throw new RuntimeError('invalid_arguments', 'Supply a boolean good flag for query-log-mark')
+      }
+      const source = body.source === undefined ? 'model' : body.source
+      if (typeof source !== 'string' || !['human', 'model', 'task_outcome'].includes(source)) {
+        throw new RuntimeError('invalid_arguments', 'Supply source as human, model, or task_outcome')
+      }
+      result = await this.client.request('POST', '/v1/query-log/mark', { ...body, source })
+    } else if (operation === 'merge') {
+      if (!Array.isArray(body.ids) || body.ids.length < 2 || !body.ids.every(entry => typeof entry === 'string' && RECORD_ID.test(entry))) {
+        throw new RuntimeError('invalid_id', 'Supply at least two full memory IDs for merge')
+      }
+      if (typeof body.content !== 'string' || !body.content.trim()) {
+        throw new RuntimeError('invalid_arguments', 'Supply merged content for merge')
+      }
+      if (body.parent_id !== undefined || body.importance === 'important') {
+        if (typeof body.parent_id !== 'string' || !RECORD_ID.test(body.parent_id) || body.ids.includes(body.parent_id)) {
+          throw new RuntimeError('parent_required', 'Read and choose a real parent before writing an important record or changing placement')
+        }
+        await show(body.parent_id)
+      }
+      signal.throwIfAborted()
+      result = await this.client.request('POST', '/v1/memories/merge', body)
     } else if (WRITE_OPERATIONS.has(operation)) {
       let target: Record<string, unknown> | undefined
       if (operation !== 'remember') target = await show(identifier())

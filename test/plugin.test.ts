@@ -4,8 +4,8 @@ import { Context } from '@deepseek-ai/cordis'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import { apply, Config } from '../lib/index.js'
-import { containsSecret, recallText, RULES, RULES_ZH, storeText } from '../lib/memory.js'
-import { MemoryRuntime } from '../lib/runtime.js'
+import { containsSecret, recallMeta, recallText, RULES, RULES_ZH, storeText } from '../lib/memory.js'
+import { isWriteOperation, MemoryRuntime } from '../lib/runtime.js'
 import { RuntimeError } from '../vendor/respire-runtime-client.mjs'
 
 const hit = { id: 'abcdef01-0000-4000-8000-000000000000', title: '项目使用原生插件', score: 0.82 }
@@ -25,6 +25,7 @@ globalThis.fetch = async (url, init) => {
   if (new URL(url).pathname === '/v1/health') return Response.json({ status: 'ready', instance_id: 'fixture', account_id: 'fixture-account', generation: 1, capabilities: [] })
   const call = { method: init.method, path: new URL(url).pathname, payload: init.body ? JSON.parse(init.body) : {} }
   const value = handler(call)
+  if (value instanceof Response) return value
   if (value instanceof Error) throw value
   return Response.json(value)
 }
@@ -900,6 +901,59 @@ test('transient status failure retries on the next turn', async () => {
   await h.ctx.fiber.dispose()
 })
 
+test('recallMeta maps short IDs to full UUIDs for query-log-mark and preserves null request_id', async () => {
+  const reqId = '77777777-7777-4777-8777-777777777777'
+  const metaNull = recallMeta({ hits: [{ memory: hit, score: 0.9 }], request_id: null }, 5, 0, 1500)
+  assert.equal(metaNull.requestId, null)
+  assert.equal(metaNull.ids[hit.id.slice(0, 8)], hit.id)
+
+  const h = harness({}, call => {
+    if (call.path === '/v1/memories/recall') return { request_id: reqId, hits: [{ memory: hit, score: 0.9 }] }
+    if (call.path === '/v1/query-log/mark') return { ok: true }
+    return { hits: [] }
+  })
+  await h.step([human('需要查询之前那条记忆')])
+  const res = await h.tool('respire_memory', {
+    operation: 'query-log-mark',
+    payload: { request_id: 'last', ids: [hit.id.slice(0, 8)], good: true },
+  })
+  assert.deepEqual(res.value, { ok: true })
+  const markCall = h.calls.find(c => c.path === '/v1/query-log/mark')
+  assert.equal(markCall.payload.request_id, reqId)
+  assert.deepEqual(markCall.payload.ids, [hit.id])
+  assert.equal(markCall.payload.source, 'model')
+  await h.ctx.fiber.dispose()
+})
+
+test('422 candidate_review_required and 503 index_pending surface clearly without unknown-write warning on 422', async () => {
+  const h = harness()
+  responses.set(h.url, call => {
+    h.calls.push(call)
+    if (call.path === '/v1/status/light') return { space_id: 'fixture', memory_count: 10, diary_count: 0, indexed_count: 10 }
+    if (call.path === '/v1/memories') {
+      return Response.json({ code: 'candidate_review_required', detail: 'review candidates' }, { status: 422 })
+    }
+    if (call.path === '/v1/memories/recall') {
+      return Response.json({ code: 'index_pending', detail: 'indexing' }, { status: 503 })
+    }
+    return { hits: [] }
+  })
+  await assert.rejects(
+    h.tool('respire_memory', { operation: 'remember', payload: { content: 'fact', importance: 'trivial' } }),
+    err => err instanceof RuntimeError && err.code === 'candidate_review_required' && err.status === 422
+      && /candidate_review_required/.test(err.message) && !/outcome may be unknown/.test(err.message),
+  )
+  await assert.rejects(
+    h.tool('respire_memory', { operation: 'recall', payload: { query: 'fact' } }),
+    err => err instanceof RuntimeError && err.code === 'index_pending' && err.status === 503
+      && /index_pending/.test(err.message),
+  )
+  await h.ctx.fiber.dispose()
+  for (const phrase of ['index_pending', 'chain', 'query-log-mark', 'dangling orphans']) {
+    assert.ok(RULES.includes(phrase), phrase)
+  }
+})
+
 test('transient status failure retries during goal-only turns', async () => {
   let failStatus = true
   const h = harness()
@@ -919,5 +973,58 @@ test('transient status failure retries during goal-only turns', async () => {
   const third = await h.step([goal('目标三：不再重复检查', 3, 3, 'g3')], 3)
   assert.doesNotMatch(textOf(third), /Runtime unavailable/)
   assert.equal(h.calls.filter(c => c.path === '/v1/status/light').length, 2)
+  await h.ctx.fiber.dispose()
+})
+
+test('isWriteOperation classifies diary POST as a write while leaving diary GET read-only', () => {
+  assert.equal(isWriteOperation('diary', { date: '2026-12-18', content: 'log' }), true)
+  assert.equal(isWriteOperation('diary', { date: '2026-12-18' }), false)
+  assert.equal(isWriteOperation('merge', { ids: [] }), true)
+  assert.equal(isWriteOperation('chain', { id: hit.id }), false)
+})
+
+test('recallHistory retains originating request_id across multiple recalls', async () => {
+  const req1 = '11111111-1111-4111-8111-111111111111'
+  const req2 = '22222222-2222-4222-8222-222222222222'
+  const hit2 = { id: 'fedcba98-0000-4000-8000-000000000000', title: '第二条记忆' }
+  let step = 0
+  const h = harness({}, call => {
+    if (call.path === '/v1/memories/recall') {
+      step++
+      return step === 1
+        ? { request_id: req1, hits: [{ memory: hit, score: 0.9 }] }
+        : { request_id: req2, hits: [{ memory: hit2, score: 0.9 }] }
+    }
+    if (call.path === '/v1/query-log/mark') return { ok: true }
+    return { hits: [] }
+  })
+  await h.step([human('第一轮查询')])
+  await h.step([human('第二轮查询')], 2)
+  await h.tool('respire_memory', { operation: 'query-log-mark', payload: { request_id: 'last', ids: [hit.id.slice(0, 8)], good: true } })
+  const mark = h.calls.find(c => c.path === '/v1/query-log/mark')
+  assert.equal(mark.payload.request_id, req1)
+  assert.deepEqual(mark.payload.ids, [hit.id])
+
+  // Null-request recall must fail closed rather than falling back to a later request_id.
+  const hitNull = { id: '12345678-0000-4000-8000-000000000000', title: '无请求ID记忆' }
+  const h2 = harness({}, call => {
+    if (call.path === '/v1/memories/recall') {
+      return h2.calls.filter(c => c.path === '/v1/memories/recall').length === 1
+        ? { request_id: null, hits: [{ memory: hitNull, score: 0.9 }] }
+        : { request_id: req2, hits: [{ memory: hit2, score: 0.9 }] }
+    }
+    return { hits: [] }
+  })
+  await h2.step([human('无请求查询')])
+  await h2.step([human('有请求查询')], 2)
+  await assert.rejects(
+    h2.tool('respire_memory', { operation: 'query-log-mark', payload: { request_id: 'last', ids: [hitNull.id.slice(0, 8)], good: true } }),
+    err => err instanceof RuntimeError && err.code === 'invalid_arguments',
+  )
+  await assert.rejects(
+    h2.tool('respire_memory', { operation: 'query-log-mark', payload: { request_id: req2, ids: [hitNull.id.slice(0, 8)], good: true } }),
+    err => err instanceof RuntimeError && err.code === 'invalid_arguments',
+  )
+  await h2.ctx.fiber.dispose()
   await h.ctx.fiber.dispose()
 })

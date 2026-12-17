@@ -4,8 +4,8 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed, UserMessage } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import z from '@deepseek-ai/schemastery'
-import { containsSecret, MCP_WRITE_DENIAL, SHELL_WRITE_DENIAL, shellTool, memoryToolWrite, memoryWrite, recallText, record, RULES, RULES_ZH, SKILL_PREFIX, SKIP_PREFIX, STORE_PREFIX, STORE_GUIDANCE, storeText } from './memory.js'
-import { MemoryRuntime, OPERATIONS, WRITE_OPERATIONS } from './runtime.js'
+import { containsSecret, MCP_WRITE_DENIAL, SHELL_WRITE_DENIAL, shellTool, memoryToolWrite, memoryWrite, recallMeta, record, RULES, RULES_ZH, SKILL_PREFIX, SKIP_PREFIX, STORE_PREFIX, STORE_GUIDANCE, storeText } from './memory.js'
+import { isWriteOperation, MemoryRuntime, OPERATIONS, WRITE_OPERATIONS } from './runtime.js'
 import { RuntimeError } from '../vendor/respire-runtime-client.mjs'
 import type { Json } from '../vendor/respire-runtime-client.mjs'
 
@@ -98,6 +98,17 @@ interface ObstacleState {
   holdSince?: number
 }
 
+interface RecallEntry {
+  fullId: string
+  requestId: string | null
+}
+
+interface RecallHistory {
+  lastRequestId: string | null
+  byShort: Map<string, RecallEntry>
+  byFull: Map<string, string | null>
+}
+
 interface AgentState {
   checked: boolean
   ready: boolean
@@ -107,6 +118,62 @@ interface AgentState {
   hasStatusFailedTurn?: boolean
   turn?: TurnState
   obstacle?: ObstacleState
+  recallHistory?: RecallHistory
+}
+
+function recordRecallHistory(state: AgentState, meta: { requestId: string | null, ids: Record<string, string> }): void {
+  const history = state.recallHistory ??= { lastRequestId: null, byShort: new Map(), byFull: new Map() }
+  history.lastRequestId = meta.requestId
+  for (const [shortId, fullId] of Object.entries(meta.ids)) {
+    history.byShort.set(shortId, { fullId, requestId: meta.requestId })
+    history.byFull.set(fullId, meta.requestId)
+    if (history.byShort.size > 200) {
+      const oldest = history.byShort.keys().next().value
+      if (oldest !== undefined) history.byShort.delete(oldest)
+    }
+    if (history.byFull.size > 200) {
+      const oldest = history.byFull.keys().next().value
+      if (oldest !== undefined) history.byFull.delete(oldest)
+    }
+  }
+}
+
+function resolveMarkPayload(state: AgentState, payload: Record<string, unknown>): Record<string, unknown> {
+  const history = state.recallHistory
+  if (!history) return payload
+  const next = { ...payload }
+  const matchedRequestIds = new Set<string>()
+  let matchedNullRequest = false
+  if (Array.isArray(next.ids)) {
+    next.ids = next.ids.map(item => {
+      if (typeof item !== 'string') return item
+      const entry = history.byShort.get(item)
+      if (entry) {
+        if (entry.requestId) matchedRequestIds.add(entry.requestId)
+        else matchedNullRequest = true
+        return entry.fullId
+      }
+      if (history.byFull.has(item)) {
+        const req = history.byFull.get(item)
+        if (req) matchedRequestIds.add(req)
+        else matchedNullRequest = true
+      }
+      return item
+    })
+  }
+  if (matchedNullRequest) {
+    throw new RuntimeError('invalid_arguments', 'Cannot submit query-log-mark when originating recall request_id is null')
+  }
+  if (matchedRequestIds.size > 1) {
+    throw new RuntimeError('invalid_arguments', 'Supply explicit request_id when marking memories from multiple recalls')
+  }
+  if (next.request_id === undefined || next.request_id === 'last' || next.request_id === 'current') {
+    const resolvedReq = matchedRequestIds.size === 1 ? [...matchedRequestIds][0] : history.lastRequestId
+    if (resolvedReq) next.request_id = resolvedReq
+  } else if (matchedRequestIds.size === 1 && !matchedRequestIds.has(String(next.request_id))) {
+    throw new RuntimeError('invalid_arguments', 'Explicit request_id does not match the originating recall request_id')
+  }
+  return next
 }
 
 function contextMessage(text: string, summary?: string): UserMessage {
@@ -297,14 +364,17 @@ export function apply(ctx: Context, options: Config = {}): void {
   toolHost.tools.guard(exec => {
     if (memoryToolWrite(exec.name)) return MCP_WRITE_DENIAL
     if (shellTool(exec.name) && memoryWrite(commandOf(exec), config.runtimeUrl)) return SHELL_WRITE_DENIAL
-    if (exec.name === 'respire_memory' && WRITE_OPERATIONS.has(String(record(exec.arguments)?.operation))) return holdReason(exec)
+    if (exec.name === 'respire_memory') {
+      const args = record(exec.arguments)
+      if (isWriteOperation(args?.operation, args?.payload)) return holdReason(exec)
+    }
   })
   ctx.effect(() => toolHost.tools.register({
     name: 'respire_memory',
     description: 'Foreground Respire Runtime tool. Read prompt and agent-config before writing; recall candidates and show full bodies. For important records, choose and read a full parent_id. Use operation IDs and receipt after an uncertain write; never replay automatically. No shell or separate MCP server is needed.',
     parameters: { type: 'object', properties: {
       operation: { type: 'string', enum: OPERATIONS },
-      payload: { type: 'object', additionalProperties: true, description: 'Runtime JSON: recall {query, top_k}; show {id}; remember {content, title, importance, parent_id, operation_id}; update/retitle {id, ...fields}; receipt {id: operation_id}; policy/status/tree/taxonomy {}.' },
+      payload: { type: 'object', additionalProperties: true, description: 'Runtime JSON: recall {query, top_k}; show/chain {id}; remember {content, title, importance, parent_id, operation_id}; update/retitle {id, ...fields}; merge {ids, content, title, parent_id, source_revisions}; diary {date, content}; diary-search {query}; diary-fragment {source_id, fragment_id}; query-log-mark {request_id, ids, good, source}; receipt {id: operation_id}; status/prompt/agent-config/tree/taxonomy {}.' },
     }, required: ['operation', 'payload'], additionalProperties: false },
     output: { schema: {}, render(args, value) {
       const operation = record(args)?.operation
@@ -317,19 +387,33 @@ export function apply(ctx: Context, options: Config = {}): void {
       const signal = AbortSignal.any([exec.signal, lifetime.signal])
       signal.throwIfAborted()
       try {
-        const value = await runtime.call(String(input?.operation), input?.payload as Json, signal)
+        let payload = input?.payload as Record<string, unknown> | undefined
+        if (input?.operation === 'query-log-mark' && payload && exec.agent) {
+          payload = resolveMarkPayload(stateOf(exec.agent), payload)
+        }
+        const value = await runtime.call(String(input?.operation), payload as Json, signal)
         if (input?.operation === 'recall' && exec.agent) {
-          const obstacle = stateOf(exec.agent).obstacle
-          if (obstacle) { obstacle.consecutive = 0; obstacle.holdSince = undefined }
+          const state = stateOf(exec.agent)
+          if (state.obstacle) { state.obstacle.consecutive = 0; state.obstacle.holdSince = undefined }
+          const hits = record(value)?.hits
+          if (Array.isArray(hits)) {
+            recordRecallHistory(state, recallMeta(value, Math.max(hits.length, 1), 0, Number.MAX_SAFE_INTEGER))
+          }
         }
         return value
       } catch (error) {
         const code = error instanceof RuntimeError ? error.code : signal.aborted ? 'cancelled' : 'failed'
         const status = error instanceof RuntimeError ? error.status : undefined
+        if (error instanceof RuntimeError && code === 'candidate_review_required' && status === 422) {
+          throw Object.assign(new RuntimeError(code, 'Respire Runtime 422 candidate_review_required: review overlapping candidates with candidates/show and pass exact_revision or use update/merge.', status), { cause: error })
+        }
+        if (error instanceof RuntimeError && code === 'index_pending' && status === 503) {
+          throw Object.assign(new RuntimeError(code, 'Respire Runtime 503 index_pending: index is still building; do not treat unindexed results as empty or retry blind.', status), { cause: error })
+        }
         const uncertain = ['timeout', 'transport_error', 'invalid_json', 'cancelled'].includes(code)
-          || code === 'http_error' && (status == null || status >= 500 || status === 408 || status === 429)
+          || (code === 'http_error' || status != null) && (status == null || status >= 500 || status === 408 || status === 429)
         if (!uncertain) throw error
-        const warning = WRITE_OPERATIONS.has(String(input?.operation))
+        const warning = isWriteOperation(input?.operation, input?.payload)
           ? ' For any submitted write, the outcome may be unknown; verify read-only before any explicit retry.' : ''
         throw Object.assign(new RuntimeError(code, `Respire Runtime: ${code}.${warning}`, status), { cause: error })
       }
@@ -418,9 +502,11 @@ export function apply(ctx: Context, options: Config = {}): void {
     const recall = async (query: string): Promise<{ text: string, summary: string } | undefined> => {
       try {
         const doc = await call('recall', { query, top_k: config.recallLimit })
-        const { text, count } = recallText(doc, config.recallLimit, config.recallThreshold,
+        const meta = recallMeta(doc, config.recallLimit, config.recallThreshold,
           config.budgetChars - `Memory: ${config.recallLimit} found\n`.length)
+        const { text, count } = meta
         state.ready = true
+        recordRecallHistory(state, meta)
         if (state.obstacle) { state.obstacle.consecutive = 0; state.obstacle.holdSince = undefined }
         const summary = count ? `Memory: ${count} found` : 'Memory: no match'
         return { text, summary }
@@ -496,12 +582,12 @@ export function apply(ctx: Context, options: Config = {}): void {
     if (current.hadGoal && config.goalNudgeEvery > 0
       && current.goalRound % config.goalNudgeEvery === 0 && !current.goalNudged) {
       current.goalNudged = true
-      agent.steer(contextMessage('【respire · goal wrap-up check】This goal round may have produced new facts, decisions, agreements, or lessons. Check same-subject candidates, read them, then update or store with a chosen parent; use a fact-sentence title. If already stored or nothing needs storing, end directly and do not repeat the answer.'))
+      agent.steer(contextMessage('【respire · goal wrap-up check】This goal round may have produced new facts, decisions, agreements, or lessons. Check same-subject candidates, read full bodies with show, and prefer update or merge before creating a new record with a chosen parent; use a fact-sentence title. If already stored or nothing needs storing, end directly and do not repeat the answer.'))
       return
     }
     if (!current.hadUser || current.reminded || config.storeNudgeEvery === 0
       || state.rounds % config.storeNudgeEvery !== 0) return
     current.reminded = true
-    agent.steer(contextMessage('【respire · wrap-up check, this round only】If this turn produced new facts, decisions, agreements, or lessons, check same-subject candidates, read them, then update or store with a chosen parent; use a fact-sentence title. If already stored or nothing needs storing, end directly and do not repeat the answer.'))
+    agent.steer(contextMessage('【respire · wrap-up check, this round only】If this turn produced new facts, decisions, agreements, or lessons, check same-subject candidates, read full bodies with show, and prefer update or merge before creating a new record with a chosen parent; use a fact-sentence title. If already stored or nothing needs storing, end directly and do not repeat the answer.'))
   })
 }

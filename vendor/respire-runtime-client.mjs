@@ -11,6 +11,7 @@ const UNSCOPED_POSTS = new Map([
   ['/v1/query-log/mark', 'write'],
 ]);
 const SECRET_KEY = /^(?:[\w-]*(?:pass(?:word|wd)|pwd|api[_ -]?key|access[_ -]?key|token|authorization|secret|private[_ -]?key)|\u5bc6\u7801|\u53e3\u4ee4|\u79c1\u94a5)$/i;
+const ALLOWED_PROTOCOL_KEYS = new Set(['review_token']);
 const SECRET_TEXT = /-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[A-Za-z0-9_-]{12,}|\b(?:sk|rk)_live_[A-Za-z0-9]{8,}|\bAIza[0-9A-Za-z_-]{35}\b|\bAKIA[0-9A-Z]{16}\b|\bBearer\s+[A-Za-z0-9._~+/=-]{8,}|:\/\/[^\s/:?#@]+:[^\s/?#@]+@|(?:pass(?:word|wd)|pwd|api[_ -]?key|access[_ -]?key|token|authorization|secret|private[_ -]?key|\u5bc6\u7801|\u53e3\u4ee4|\u79c1\u94a5)["']?\s*[:=\uFF1A]\s*\S+/i;
 
 /** Conservative pre-flight blocking; callers must remove credentials before retrying. */
@@ -19,17 +20,18 @@ export function containsSecret(value) {
   if (Array.isArray(value)) return value.some(containsSecret);
   if (value && typeof value === 'object') {
     return Object.entries(value).some(([key, item]) =>
-      (SECRET_KEY.test(key) && item !== null && item !== '') || containsSecret(item));
+      (!ALLOWED_PROTOCOL_KEYS.has(key) && SECRET_KEY.test(key) && item !== null && item !== '') || containsSecret(item));
   }
   return false;
 }
 
 export class RuntimeError extends Error {
-  constructor(code, message, status = null) {
+  constructor(code, message, status = null, problem = null) {
     super(message);
     this.name = 'RuntimeError';
     this.code = code;
     this.status = status;
+    this.problem = problem;
   }
 }
 
@@ -143,8 +145,8 @@ export class RuntimeClient {
           this._connected(candidate, health);
           return this;
         } catch (error) {
-          // Only an unreachable endpoint advances the documented discovery chain.
-          if (!(error instanceof RuntimeError) || !['transport_error', 'timeout'].includes(error.code)) throw error;
+          // Only an unreachable endpoint (no HTTP status) advances the documented discovery chain.
+          if (!(error instanceof RuntimeError) || error.status !== null || !['transport_error', 'timeout'].includes(error.code)) throw error;
         }
       }
     }
@@ -173,9 +175,30 @@ export class RuntimeClient {
       response = await fetch(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body),
         redirect: 'manual', signal });
       if (!response.ok) {
-        const error = new RuntimeError('http_error', `Runtime returned HTTP ${response.status}`, response.status);
-        try { await response.body?.cancel(); }
-        catch (cause) { error.cause = cause; }
+        let problem = null;
+        let cancelCause;
+        const contentType = response.headers?.get('content-type') || '';
+        if (contentType.includes('json')) {
+          try { problem = await response.json(); }
+          catch (err) {
+            if (!(err instanceof SyntaxError)) throw err;
+            problem = null;
+          }
+        } else {
+          try { await response.body?.cancel(); }
+          catch (cause) { cancelCause = cause; }
+        }
+        const code = (problem && typeof problem.code === 'string' && problem.code) || 'http_error';
+        const detail = problem && (typeof problem.detail === 'string' && problem.detail
+          ? problem.detail
+          : (typeof problem.title === 'string' && problem.title ? problem.title : null));
+        const error = new RuntimeError(
+          code,
+          detail || `Runtime returned HTTP ${response.status}`,
+          response.status,
+          problem,
+        );
+        if (cancelCause !== undefined) error.cause = cancelCause;
         throw error;
       }
       if (response.status === 204) return null;
@@ -221,7 +244,7 @@ export class RuntimeClient {
       const expected = scopeOf({ ...pinned, ...submitted });
       sameScope(pinned, expected);
       sameScope(expected, scopeOf(await this.health()));
-      body = { ...body, expected_scope: expected };
+      if (method !== 'DELETE' || body !== undefined) body = { ...body, expected_scope: expected };
     }
     const timeout = this.timeouts[route === '/v1/health' ? 'health' : unscopedTier ?? (write ? 'write' : 'recall')];
     return this._send(this.url, path, method, body, timeout);
