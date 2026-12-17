@@ -1021,6 +1021,10 @@ test('recallHistory retains originating request_id across multiple recalls', asy
     h2.tool('respire_memory', { operation: 'query-log-mark', payload: { request_id: 'last', ids: [hitNull.id.slice(0, 8)], good: true } }),
     err => err instanceof RuntimeError && err.code === 'invalid_arguments',
   )
+  await assert.rejects(
+    h2.tool('respire_memory', { operation: 'query-log-mark', payload: { request_id: req2, ids: [hitNull.id.slice(0, 8)], good: true } }),
+    err => err instanceof RuntimeError && err.code === 'invalid_arguments',
+  )
   await h2.ctx.fiber.dispose()
   await h.ctx.fiber.dispose()
 })

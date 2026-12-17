@@ -161,15 +161,17 @@ function resolveMarkPayload(state: AgentState, payload: Record<string, unknown>)
       return item
     })
   }
+  if (matchedNullRequest) {
+    throw new RuntimeError('invalid_arguments', 'Cannot submit query-log-mark when originating recall request_id is null')
+  }
+  if (matchedRequestIds.size > 1) {
+    throw new RuntimeError('invalid_arguments', 'Supply explicit request_id when marking memories from multiple recalls')
+  }
   if (next.request_id === undefined || next.request_id === 'last' || next.request_id === 'current') {
-    if (matchedRequestIds.size > 1) {
-      throw new RuntimeError('invalid_arguments', 'Supply explicit request_id when marking memories from multiple recalls')
-    }
-    if (matchedNullRequest) {
-      throw new RuntimeError('invalid_arguments', 'Cannot submit query-log-mark when originating recall request_id is null')
-    }
     const resolvedReq = matchedRequestIds.size === 1 ? [...matchedRequestIds][0] : history.lastRequestId
     if (resolvedReq) next.request_id = resolvedReq
+  } else if (matchedRequestIds.size === 1 && !matchedRequestIds.has(String(next.request_id))) {
+    throw new RuntimeError('invalid_arguments', 'Explicit request_id does not match the originating recall request_id')
   }
   return next
 }
