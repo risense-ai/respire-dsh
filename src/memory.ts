@@ -134,9 +134,9 @@ export function recallMeta(doc: Json, limit: number, threshold: number, budget: 
       || typeof memory.title !== 'string' || containsSecret(memory.title) || typeof hit?.score !== 'number'
       || !Number.isFinite(hit.score) || hit.score < threshold) continue
     const shortId = memory.id.slice(0, 8)
-    ids[shortId] = memory.id
     const next = `\n- [${hit.score.toFixed(2)}] ${memory.title.replace(/[\r\n]+/g, ' ')} (${shortId})${memory.superseded_by ? ' → superseded, read the replacing record first' : ''}`
     if (text.length + next.length > budget) break
+    ids[shortId] = memory.id
     text += next
     if (++count >= limit) break
   }

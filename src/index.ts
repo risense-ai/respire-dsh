@@ -143,22 +143,30 @@ function resolveMarkPayload(state: AgentState, payload: Record<string, unknown>)
   if (!history) return payload
   const next = { ...payload }
   const matchedRequestIds = new Set<string>()
+  let matchedNullRequest = false
   if (Array.isArray(next.ids)) {
     next.ids = next.ids.map(item => {
       if (typeof item !== 'string') return item
       const entry = history.byShort.get(item)
       if (entry) {
         if (entry.requestId) matchedRequestIds.add(entry.requestId)
+        else matchedNullRequest = true
         return entry.fullId
       }
-      const req = history.byFull.get(item)
-      if (req) matchedRequestIds.add(req)
+      if (history.byFull.has(item)) {
+        const req = history.byFull.get(item)
+        if (req) matchedRequestIds.add(req)
+        else matchedNullRequest = true
+      }
       return item
     })
   }
   if (next.request_id === undefined || next.request_id === 'last' || next.request_id === 'current') {
     if (matchedRequestIds.size > 1) {
       throw new RuntimeError('invalid_arguments', 'Supply explicit request_id when marking memories from multiple recalls')
+    }
+    if (matchedNullRequest && matchedRequestIds.size === 0) {
+      throw new RuntimeError('invalid_arguments', 'Cannot submit query-log-mark when originating recall request_id is null')
     }
     const resolvedReq = matchedRequestIds.size === 1 ? [...matchedRequestIds][0] : history.lastRequestId
     if (resolvedReq) next.request_id = resolvedReq
@@ -385,7 +393,10 @@ export function apply(ctx: Context, options: Config = {}): void {
         if (input?.operation === 'recall' && exec.agent) {
           const state = stateOf(exec.agent)
           if (state.obstacle) { state.obstacle.consecutive = 0; state.obstacle.holdSince = undefined }
-          recordRecallHistory(state, recallMeta(value, config.recallLimit, config.recallThreshold, config.budgetChars))
+          const hits = record(value)?.hits
+          if (Array.isArray(hits)) {
+            recordRecallHistory(state, recallMeta(value, Math.max(hits.length, 1), 0, Number.MAX_SAFE_INTEGER))
+          }
         }
         return value
       } catch (error) {

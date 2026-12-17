@@ -1004,5 +1004,23 @@ test('recallHistory retains originating request_id across multiple recalls', asy
   const mark = h.calls.find(c => c.path === '/v1/query-log/mark')
   assert.equal(mark.payload.request_id, req1)
   assert.deepEqual(mark.payload.ids, [hit.id])
+
+  // Null-request recall must fail closed rather than falling back to a later request_id.
+  const hitNull = { id: '12345678-0000-4000-8000-000000000000', title: '无请求ID记忆' }
+  const h2 = harness({}, call => {
+    if (call.path === '/v1/memories/recall') {
+      return h2.calls.filter(c => c.path === '/v1/memories/recall').length === 1
+        ? { request_id: null, hits: [{ memory: hitNull, score: 0.9 }] }
+        : { request_id: req2, hits: [{ memory: hit2, score: 0.9 }] }
+    }
+    return { hits: [] }
+  })
+  await h2.step([human('无请求查询')])
+  await h2.step([human('有请求查询')], 2)
+  await assert.rejects(
+    h2.tool('respire_memory', { operation: 'query-log-mark', payload: { request_id: 'last', ids: [hitNull.id.slice(0, 8)], good: true } }),
+    err => err instanceof RuntimeError && err.code === 'invalid_arguments',
+  )
+  await h2.ctx.fiber.dispose()
   await h.ctx.fiber.dispose()
 })
