@@ -7,6 +7,13 @@ export const OPERATIONS = ['status', 'recall', 'show', 'remember', 'update', 're
   'prompt', 'agent-config', 'taxonomy', 'tree', 'candidates', 'receipt'] as const
 export const WRITE_OPERATIONS = new Set(['remember', 'update', 'retitle', 'merge'])
 
+export function isWriteOperation(operation: unknown, payload: unknown): boolean {
+  if (typeof operation !== 'string') return false
+  if (WRITE_OPERATIONS.has(operation)) return true
+  const args = record(payload)
+  return operation === 'diary' && Boolean(args && 'content' in args)
+}
+
 export class MemoryRuntime {
   readonly client: RuntimeClient
 

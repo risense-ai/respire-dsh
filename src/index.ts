@@ -5,7 +5,7 @@ import type { ContextFormed, UserMessage } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import z from '@deepseek-ai/schemastery'
 import { containsSecret, MCP_WRITE_DENIAL, SHELL_WRITE_DENIAL, shellTool, memoryToolWrite, memoryWrite, recallMeta, record, RULES, RULES_ZH, SKILL_PREFIX, SKIP_PREFIX, STORE_PREFIX, STORE_GUIDANCE, storeText } from './memory.js'
-import { MemoryRuntime, OPERATIONS, WRITE_OPERATIONS } from './runtime.js'
+import { isWriteOperation, MemoryRuntime, OPERATIONS, WRITE_OPERATIONS } from './runtime.js'
 import { RuntimeError } from '../vendor/respire-runtime-client.mjs'
 import type { Json } from '../vendor/respire-runtime-client.mjs'
 
@@ -298,7 +298,10 @@ export function apply(ctx: Context, options: Config = {}): void {
   toolHost.tools.guard(exec => {
     if (memoryToolWrite(exec.name)) return MCP_WRITE_DENIAL
     if (shellTool(exec.name) && memoryWrite(commandOf(exec), config.runtimeUrl)) return SHELL_WRITE_DENIAL
-    if (exec.name === 'respire_memory' && WRITE_OPERATIONS.has(String(record(exec.arguments)?.operation))) return holdReason(exec)
+    if (exec.name === 'respire_memory') {
+      const args = record(exec.arguments)
+      if (isWriteOperation(args?.operation, args?.payload)) return holdReason(exec)
+    }
   })
   ctx.effect(() => toolHost.tools.register({
     name: 'respire_memory',
@@ -352,7 +355,7 @@ export function apply(ctx: Context, options: Config = {}): void {
         const uncertain = ['timeout', 'transport_error', 'invalid_json', 'cancelled'].includes(code)
           || (code === 'http_error' || status != null) && (status == null || status >= 500 || status === 408 || status === 429)
         if (!uncertain) throw error
-        const warning = WRITE_OPERATIONS.has(String(input?.operation))
+        const warning = isWriteOperation(input?.operation, input?.payload)
           ? ' For any submitted write, the outcome may be unknown; verify read-only before any explicit retry.' : ''
         throw Object.assign(new RuntimeError(code, `Respire Runtime: ${code}.${warning}`, status), { cause: error })
       }
