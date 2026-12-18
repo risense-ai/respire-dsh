@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.16
+
+- Upgrade to M18 memory governance, Runtime deduplication operations (candidates/update/merge/chain/query-log/mark), and English SSOT (#21).
+
 ## 0.1.15
 
 - Consolidate obstacle-recall rules, English literal body markers (`【Cause】`, `【Action】`, `【Result】`, `【Trigger】`), and turn-based status retry onto M10 HTTP Runtime (#17).
